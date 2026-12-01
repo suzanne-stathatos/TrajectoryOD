@@ -1,0 +1,518 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="Self-training adapts a video detector and breaks what its confidence scores mean. TRACE and GATER use temporal persistence to adapt without source data or box labels and keep the tracker's thresholds valid.">
+  <title>Calibration-Preserving Source-Free Detector Adaptation for Detection and Tracking in Low-SNR Video</title>
+  <link rel="canonical" href="https://suzanne-stathatos.github.io/TrajectoryOD/">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://suzanne-stathatos.github.io/TrajectoryOD/">
+  <meta property="og:title" content="Calibration-Preserving Source-Free Detector Adaptation for Detection and Tracking in Low-SNR Video">
+  <meta property="og:description" content="Self-training gains mAP and loses tracks. Temporal persistence repairs it, with no source data and no box labels.">
+  <meta property="og:image" content="https://suzanne-stathatos.github.io/TrajectoryOD/static/figures/preview.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="One sonar frame three times, with the boxes of the source detector, of self-training and of TRACE with GATER.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Calibration-Preserving Source-Free Detector Adaptation for Detection and Tracking in Low-SNR Video">
+  <meta name="twitter:description" content="Self-training gains mAP and loses tracks. Temporal persistence repairs it, with no source data and no box labels.">
+  <meta name="twitter:image" content="https://suzanne-stathatos.github.io/TrajectoryOD/static/figures/preview.jpg">
+  <link rel="icon" type="image/svg+xml" href="static/figures/favicon.svg?v=4">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="static/css/site.css?v=9">
+</head>
+<body>
+  <div class="wrap">
+    <main>
+      <article>
+        <nav class="route" aria-label="Sections of this page">
+          <span class="route-label" id="route-label" aria-hidden="true" hidden></span>
+          <svg viewBox="0 0 700 32" preserveAspectRatio="none" aria-hidden="true">
+            <path class="route-track" id="route-track" d=""></path>
+            <path class="route-progress" id="route-progress" d=""></path>
+          </svg>
+          <div class="route-parts" aria-hidden="true"><span data-from="0" data-to="0" style="left:0;transform:none">Background</span><span data-from="1" data-to="3">The problem</span><span data-from="4" data-to="5">The repair</span><span data-from="6" data-to="8">Results</span></div>
+          <a class="route-stop" href="#background" data-title="Background">                <span class="route-node"></span><span class="sr-only">Background</span></a>
+          <a class="route-stop" href="#setting" data-title="Detect, then track">           <span class="route-node"></span><span class="sr-only">Detect, then track</span></a>
+          <a class="route-stop" href="#diagnosis" data-title="More mAP, fewer tracks">     <span class="route-node"></span><span class="sr-only">More mAP, fewer tracks</span></a>
+          <a class="route-stop" href="#calibration" data-title="Scores stop meaning what they say"><span class="route-node"></span><span class="sr-only">Scores stop meaning what they say</span></a>
+          <a class="route-stop" href="#trace" data-title="TRACE: labels from trajectories"><span class="route-node"></span><span class="sr-only">TRACE</span></a>
+          <a class="route-stop" href="#gater" data-title="GATER: re-score and remap">     <span class="route-node"></span><span class="sr-only">GATER</span></a>
+          <a class="route-stop" href="#ablation" data-title="Which component adds what">   <span class="route-node"></span><span class="sr-only">Which component adds what</span></a>
+          <a class="route-stop" href="#others" data-title="Other methods, same detector">  <span class="route-node"></span><span class="sr-only">Other methods, same detector</span></a>
+          <a class="route-stop" href="#limits" data-title="Limits">                        <span class="route-node"></span><span class="sr-only">Limits</span></a>
+          <a class="route-stop" href="#get-code" data-title="Get the code">                <span class="route-node"></span><span class="sr-only">Get the code</span></a>
+          <span class="route-marker" id="route-marker" aria-hidden="true"></span>
+        </nav>
+
+        <header id="background">
+          <h1>Calibration-Preserving Source-Free Detector Adaptation for Detection and Tracking in Low-SNR Video</h1>
+          <div class="meta">
+            <div class="authors" aria-label="Authors" id="authors">
+              <div class="author-row">
+                <a href="https://www.linkedin.com/in/suzanne-stathatos-b2209a64/"><img src="static/people/suzanne.jpg" alt="" width="48" height="48"><span class="author-name">Suzanne Stathatos</span></a>
+                <a href="https://www.linkedin.com/in/marksm1/"><img src="static/people/markus.jpg" alt="" width="48" height="48"><span class="author-name">Markus Marks</span></a>
+                <a href="https://mahobley.github.io/"><img src="static/people/michael.jpg" alt="" width="48" height="48"><span class="author-name">Michael Hobley</span></a>
+                <a href="https://www.vision.caltech.edu/"><img src="static/people/pietro.jpg" alt="" width="48" height="48"><span class="author-name">Pietro Perona</span></a>
+              </div>
+            </div>
+            <p class="affil" id="affiliations"></p>
+            <div class="links" aria-label="Paper and code">
+              <span class="soon" id="link-paper">Paper <small>arXiv soon</small></span>
+              <a href="https://github.com/suzanne-stathatos/TrajectoryOD/tree/main#readme" id="link-code">Code <small>GitHub</small></a>
+            </div>
+          </div>
+        </header>
+
+        <section class="overview" aria-label="Overview">
+          <p class="lead">Imagine you are a scientist with reams of unlabeled microscopy video. Or a fisheries biologist with years of sonar footage for counting fish. Or a rancher with footage of your cattle, which you want to track and count remotely.</p>
+          <ul class="plain">
+            <li><b>You have a pretrained model, but not its data.</b> You can pick up a large pretrained model such as SAM 3 or DINO. You get its weights and its settings, and none of the data it was trained on.</li>
+            <li><b>You have video, but no labels.</b> There are hours of it, and nobody has time to draw boxes.</li>
+            <li><b>The question.</b> How do you use those weights and settings to make the model work on your video?</li>
+            <li><b>The usual answer has a hidden cost.</b> Self-training lets the model learn from its own confident detections. <a class="em-link" href="#diagnosis">Detection improves and tracking gets worse</a>, because <a class="em-link" href="#calibration">the confidence scores inflate</a> and the tracker's settings stop working.</li>
+            <li><b>Our answer is time and count.</b> A real object persists from frame to frame and noise does not. Keep only detections that persist, during training and at test time.</li>
+            <li><b>Two methods.</b> <a class="em-link" href="#trace">TRACE</a>, short for TRAjectory- and Count-constrained sElf-training, adapts the detector. <a class="em-link" href="#gater">GATER</a>, short for Gate-Aligned Test-time Re-scoring, repairs its scores afterwards.</li>
+          </ul>
+          <p>We test the idea on two standard detectors, YOLOv5 and Deformable DETR, across three datasets.
+            They are microscopy video of cell nuclei (<a href="https://celltrackingchallenge.net/2d-datasets/">Fluo-N2DL-HeLa</a> <a class="cite" href="#ref-ctc">[2]</a>),
+            sonar video of migrating salmon (<a href="https://arxiv.org/abs/2207.09295">CFC22</a> <a class="cite" href="#ref-cfc22">[1]</a>)
+            and wildlife video of herds and flocks (<a href="https://arxiv.org/abs/2205.00158">AnimalTrack</a> <a class="cite" href="#ref-animaltrack">[3]</a>).</p>
+        </section>
+
+        <figure class="teaser" id="teaser">
+          <div class="teaser-rows" data-role="teaser"></div>
+          <div class="legend">
+            <span><svg viewBox="0 0 12 12"><rect x="1.5" y="3" width="9" height="6" fill="none" stroke="#2cc85a" stroke-width="1.8"/></svg>box on an annotated object</span>
+            <span><svg viewBox="0 0 12 12"><rect x="1.5" y="3" width="9" height="6" fill="none" stroke="#f03c3c" stroke-width="1.8"/></svg>false box</span>
+            <span><svg viewBox="0 0 12 12"><rect x="1.5" y="3" width="9" height="6" fill="none" stroke="#e0b400" stroke-width="1.8"/></svg>annotated object with no box</span>
+          </div>
+          <figcaption data-role="teaser-caption">One clip from sonar, microscopy and wildlife video. Every box shown is confident enough to start a track. Self-training adds false boxes. Ours keeps the gain without them. No detector saw a box label from the target domain.</figcaption>
+        </figure>
+
+
+        <!-- ================================================================== PART 1 -->
+        <section aria-labelledby="problem-heading">
+          <h2 id="problem-heading">Self-training gains mAP and loses tracks</h2>
+
+          <section class="subsection" id="setting">
+            <h3>Detect, then track</h3>
+            <ul class="plain">
+              <li><b>People want tracks, not boxes.</b> A detector scores boxes on every frame and a tracker links them.</li>
+              <li><b>The simple tracker that we use reads scores through fixed thresholds.</b> A box above the high gate <i>τ<sub>h</sub></i> can start a track. A box above the low gate <i>τ<sub>ℓ</sub></i> can extend one.</li>
+              <li><b>Source-free adaptation cannot re-tune them.</b> The source data is gone and the target has no labels, so the adapted scores should still be calibrated to use the source-defined thresholds.</li>
+            </ul>
+
+            <div class="stats" aria-label="The study in numbers">
+              <div class="stat"><b>3</b><span>video domains, sonar, fluorescence microscopy and wildlife</span></div>
+              <div class="stat"><b>2</b><span>detector families, YOLOv5 and Deformable DETR</span></div>
+              <div class="stat"><b>0</b><span>box labels from either domain during adaptation</span></div>
+              <div class="stat"><b>5 of 6</b><span>experiments where self-training raises calibration error</span></div>
+              <div class="stat"><b>5 of 6</b><span>experiments where self-training lowers tracking HOTA</span></div>
+              <div class="stat"><b>6</b><span>other source-free methods ported to one shared detector</span></div>
+            </div>
+
+            <ul class="plain">
+              <li><b>CFC22</b> <a class="cite" href="#ref-cfc22">[1]</a>. Sonar video of migrating salmon, adapted from one river location to a new river location. Debris or background may be confused for a fish in one frame, but is more obvious over the whole video.</li>
+              <li><b>Fluo-N2DL-HeLa</b> <a class="cite" href="#ref-ctc">[2]</a>. Fluorescence microscopy of cell nuclei, adapted from a synthetic source.</li>
+              <li><b>AnimalTrack</b> <a class="cite" href="#ref-animaltrack">[3]</a>. Wildlife video from moving cameras. A higher-SNR test of the method.</li>
+            </ul>
+          </section>
+
+          <section class="subsection" id="diagnosis">
+            <h3>More mAP, fewer tracks</h3>
+            <p>mAP depends only on how a detector <i>ranks</i> its boxes. The tracker that we use depends on the confidence scores themselves. Move the slider to watch one sonar frame as adaptation proceeds.</p>
+
+            <figure id="fig-epochs">
+              <p class="fig-title">Thirty epochs of adaptation on CFC22</p>
+              <p class="fig-sub">YOLOv5. Left, the boxes on one frame that pass the tracker's high threshold <i>τ<sub>h</sub></i> = 0.3. Right, readings over the whole test set.</p>
+              <div class="controls">
+                <label class="ctl-label" for="ep-range">Epoch</label>
+                <input class="range" id="ep-range" type="range" min="0" max="10" step="1" value="0">
+                <span data-role="ep" style="min-width:22px;color:var(--text)">0</span>
+                <button class="btn" type="button" data-role="play" style="min-width:58px">Play</button>
+              </div>
+              <div class="epochs">
+                <div class="ep-frame">
+                  <p class="ep-name"><i style="--k: var(--c-st)"></i>Self-training</p>
+                  <div class="frame" data-role="frame-st"></div>
+                  <p class="ep-count" data-role="count-st"></p>
+                </div>
+                <div class="ep-frame">
+                  <p class="ep-name"><i style="--k: var(--c-ours)"></i>TRACE</p>
+                  <div class="frame" data-role="frame-tr"></div>
+                  <p class="ep-count" data-role="count-tr"></p>
+                </div>
+                <div class="ep-charts">
+                  <p class="small-title"><b>Boxes per frame that pass the tracker's high threshold</b></p>
+                  <div style="display:flex;gap:18px"><p class="ep-name"><i style="--k: var(--c-st)"></i>Self-training</p><p class="ep-name"><i style="--k: var(--c-ours)"></i>TRACE</p></div>
+                  <div class="viz" data-role="viz-boxes"></div>
+                  <p class="small-title" style="margin-top:14px"><b>Change since the source detector</b>Detection (mAP<sub>50</sub>) and tracking (HOTA), for each method</p>
+                  <div class="ep-pair">
+                    <div><p class="ep-name"><i style="--k: var(--c-st)"></i>Self-training</p><div class="viz" data-role="viz-d-st"></div></div>
+                    <div><p class="ep-name"><i style="--k: var(--c-ours)"></i>TRACE</p><div class="viz" data-role="viz-d-tr"></div></div>
+                  </div>
+                </div>
+              </div>
+              <div class="legend">
+                <span><i class="line" style="--k: var(--c-st)"></i>self-training</span>
+                <span><i class="line" style="--k: var(--c-ours)"></i>TRACE</span>
+                <span><svg viewBox="0 0 16 12" style="width:16px"><path d="M0 6 H16" stroke="#333" stroke-width="2"/></svg><b style="font-weight:400">mAP<sub>50</sub></b></span>
+                <span><svg viewBox="0 0 16 12" style="width:16px"><path d="M0 6 H16" stroke="#333" stroke-width="2" stroke-dasharray="4 3"/></svg>HOTA</span>
+                <span><svg viewBox="0 0 16 12" style="width:16px"><path d="M0 6 H16" stroke="#868b8e" stroke-width="1.4" stroke-dasharray="2 2"/></svg>ground-truth fish per frame</span>
+                <span><svg viewBox="0 0 12 12"><rect x="1.5" y="3" width="9" height="6" fill="none" stroke="#2cc85a" stroke-width="1.8"/></svg>box on a fish</span>
+                <span><svg viewBox="0 0 12 12"><rect x="1.5" y="3" width="9" height="6" fill="none" stroke="#f03c3c" stroke-width="1.8"/></svg>false box</span>
+                <span><svg viewBox="0 0 12 12"><rect x="1.5" y="3" width="9" height="6" fill="none" stroke="#e0b400" stroke-width="1.8"/></svg>missed fish</span>
+              </div>
+              <figcaption>Epoch 0 is the source detector. The plots are read over all 69 test clips, on raw scores at the frozen gates.</figcaption>
+            </figure>
+
+            <ul class="plain">
+              <li><b>Slightly higher detection gain.</b> mAP<sub>50</sub> rises under self-training and rises slightly more under TRACE.</li>
+              <li><b>Self-training raises the confidence of detections, so more of them pass the frozen, source-defined tracker thresholds.</b> Under self-training, far more boxes pass per frame than there are fish in the scene. Under TRACE the number stays close to it.</li>
+              <li><b>The extra boxes become false tracks.</b> HOTA falls under self-training. Under TRACE it holds or rises slightly.</li>
+            </ul>
+          </section>
+
+          <section class="subsection" id="calibration">
+            <h3>Scores stop meaning what they say after self-training</h3>
+            <p><b>After TRACE and GATER, they return to the source's calibration.</b></p>
+            <p>A calibrated detector's box scored 0.7 is right about 70% of the time. D-ECE <a class="cite" href="#ref-dece">[6]</a> measures the gap between score and precision, averaged over score bins.</p>
+            <div class="eq"><math display="inline"><mtext>D-ECE</mtext><mo>=</mo><munder><mo>∑</mo><mi>b</mi></munder><mfrac><msub><mi>n</mi><mi>b</mi></msub><mi>N</mi></mfrac><mspace width="0.15em"/><mo stretchy="false" lspace="0.12em" rspace="0.12em">|</mo><msub><mi>a</mi><mi>b</mi></msub><mo>−</mo><msub><mi>c</mi><mi>b</mi></msub><mo stretchy="false" lspace="0.12em" rspace="0.12em">|</mo></math></div>
+            <figure id="fig-reliability">
+              <p class="fig-title">Calibration before and after adaptation</p>
+              <p class="fig-sub" data-role="sub"></p>
+              <div class="controls">
+                <span class="ctl-label">Dataset</span>
+                <span class="seg" data-role="ds">
+                  <button class="btn is-active" type="button" data-ds="CFC22">CFC22</button>
+                  <button class="btn" type="button" data-ds="Fluo-N2DL-HeLa">Fluo-N2DL-HeLa</button>
+                  <button class="btn" type="button" data-ds="AnimalTrack">AnimalTrack</button>
+                </span>
+                <span class="ctl-label" style="margin-left:6px">Detector</span>
+                <span class="seg" data-role="det">
+                  <button class="btn is-active" type="button" data-det="YOLOv5">YOLOv5</button>
+                  <button class="btn" type="button" data-det="Def-DETR">Def-DETR</button>
+                </span>
+              </div>
+              <div class="multi" data-role="multi"></div>
+              <div class="legend">
+                <span><svg viewBox="0 0 16 12" style="width:16px"><path d="M0 11 L16 1" stroke="#868b8e" stroke-width="1.4" stroke-dasharray="3 2"/></svg>perfect calibration</span>
+                <span><i class="band" style="--k: #55595c"></i>the gap that D-ECE averages</span>
+                <span><i class="sq" style="--k: #c9cfd2"></i>share of boxes in each score bin</span>
+              </div>
+              <figcaption>Each point is a score bin. Below the diagonal means over-confident. The last panel is read after GATER.</figcaption>
+            </figure>
+
+            <ul class="plain">
+              <li><b>Self-training makes detectors over-confident.</b> D-ECE rises on almost all dataset-detector pairs.</li>
+              <li><b>Tracking falls with it.</b> HOTA drops on most of the detector-dataset experiments, often with a higher mAP<sub>50</sub>.</li>
+              <li><b>One exception.</b> On AnimalTrack with YOLOv5 the source is under-confident, so the same push improves tracking.</li>
+            </ul>
+          </section>
+        </section>
+
+        <!-- ================================================================== PART 2 -->
+        <section aria-labelledby="repair-heading">
+          <h2 id="repair-heading">Temporal persistence repairs it, twice</h2>
+          <p>Noise can look like an object in one frame. We suspect that it does not look like a real object over multiple consecutive frames.</p>
+
+          <section class="subsection" id="trace">
+            <h3>TRACE: labels from trajectories</h3>
+            <p class="acro">TRACE stands for <span><b>TRA</b>jectory- and <b>C</b>ount-constrained s<b>E</b>lf-training</span>.</p>
+            <p>Self-training keeps confident boxes. <b>TRACE keeps boxes that persist.</b></p>
+
+            <figure>
+              <p class="fig-title">How TRACE builds its labels, step by step</p>
+              <div class="controls">
+                <button class="btn" type="button" data-role="play" style="min-width:58px">Pause</button>
+                <span class="seg" data-role="steps"></span>
+              </div>
+              <p class="step-cap" data-role="cap"></p>
+              <div class="method-img" id="fig-method"><div class="method-stage" data-role="stage"><img src="static/media/method.png?v=1" alt="Diagram of TRACE. The frozen source detector runs on the target video, a tracker links candidates into trajectories, long trajectories within the window count become positive pseudo-labels, short or surplus ones become weak negatives, and the detector is adapted with a track loss and a count loss." width="3043" height="1454"></div></div>
+              <figcaption>The diagram builds one component at a time and repeats. Press a number to jump to a step.</figcaption>
+            </figure>
+
+            <ul class="plain">
+              <li><b>A tracker selects the pseudo-labels.</b> Long trajectories are positives. Short ones are weak negatives.</li>
+              <li><b>A count caps them.</b> Only the <i>N<sub>i</sub></i> most confident trajectories per window are kept, which filters clutter that persists.</li>
+              <li><b>A count loss keeps the scores from inflating.</b> On each frame, the confidences of the most confident boxes should add up to the number of objects.</li>
+              <li><b>The count is optional.</b> TRACE reads one annotated count per window. TRACE-U gets this count number from the trajectories and needs no annotation.</li>
+            </ul>
+            <div class="eq"><math display="inline"><msub><mover><mi>N</mi><mo>^</mo></mover><mtext>soft</mtext></msub><mo>=</mo><munder><mo>∑</mo><mrow><mi>j</mi><mo>∈</mo><msub><mi>𝒦</mi><mi>t</mi></msub></mrow></munder><msub><mover><mi>p</mi><mo>^</mo></mover><mi>j</mi></msub></math><math display="inline"><msub><mi>ℒ</mi><mtext>count</mtext></msub><mo>=</mo><mtext>Huber</mtext><mo stretchy="false" lspace="0" rspace="0">(</mo><msub><mover><mi>N</mi><mo>^</mo></mover><mtext>soft</mtext></msub><mo>,</mo><msub><mi>N</mi><mi>i</mi></msub><mo stretchy="false" lspace="0" rspace="0">)</mo></math><math display="inline"><mi>ℒ</mi><mo>=</mo><msub><mi>λ</mi><mtext>track</mtext></msub><msub><mi>ℒ</mi><mtext>track</mtext></msub><mo>+</mo><msub><mi>λ</mi><mtext>count</mtext></msub><msub><mi>ℒ</mi><mtext>count</mtext></msub></math></div>
+          </section>
+
+          <section class="subsection" id="gater">
+            <h3>GATER: re-score and remap</h3>
+            <p class="acro">GATER stands for <span><b>G</b>ate-<b>A</b>ligned <b>Te</b>st-time <b>R</b>e-scoring</span>.</p>
+            <p>GATER runs after adaptation and changes only the confidences. It needs no labels and no training, so it applies to any detector.</p>
+            <ul class="plain">
+              <li><b>Re-score along time.</b> Each detection takes the mean confidence of its short track <a class="cite" href="#ref-seqnms">[9]</a>.</li>
+              <li><b>Remap to the source's density.</b> Scores are rescaled so the adapted detector passes as many boxes per frame through each gate as the source did.</li>
+              <li><b>Ranking is untouched.</b> The remap keeps the order of the scores, so mAP<sub>50</sub> does not change.</li>
+            </ul>
+            <div class="eq"><math display="inline"><mi>n</mi><mo stretchy="false" lspace="0" rspace="0">(</mo><msub><mover><mi>τ</mi><mo>^</mo></mover><mi>h</mi></msub><mo stretchy="false" lspace="0" rspace="0">)</mo><mo>=</mo><msub><mi>n</mi><mn>0</mn></msub><mo stretchy="false" lspace="0" rspace="0">(</mo><msub><mi>τ</mi><mi>h</mi></msub><mo stretchy="false" lspace="0" rspace="0">)</mo></math><math display="inline"><mi>n</mi><mo stretchy="false" lspace="0" rspace="0">(</mo><msub><mover><mi>τ</mi><mo>^</mo></mover><mi>ℓ</mi></msub><mo stretchy="false" lspace="0" rspace="0">)</mo><mo>=</mo><msub><mi>n</mi><mn>0</mn></msub><mo stretchy="false" lspace="0" rspace="0">(</mo><msub><mi>τ</mi><mi>ℓ</mi></msub><mo stretchy="false" lspace="0" rspace="0">)</mo></math></div>
+            <figure id="fig-density">
+              <p class="fig-title">How many boxes pass a threshold?</p>
+              <p class="fig-sub">Boxes per frame with a score at or above each threshold, on the CFC22 test set with YOLOv5.</p>
+              <div class="controls">
+                <span class="ctl-label">Scores</span>
+                <span class="seg" data-role="mode">
+                  <button class="btn is-active" type="button" data-mode="raw">as adapted</button>
+                  <button class="btn" type="button" data-mode="gater">after GATER</button>
+                </span>
+                <label class="ctl-label" for="dn-range" style="margin-left:6px">Threshold</label>
+                <input class="range" id="dn-range" type="range" min="0.06" max="0.9" step="0.02" value="0.3">
+                <span data-role="tau" style="min-width:30px;color:var(--text)">0.30</span>
+              </div>
+              <div class="read" data-role="read"></div>
+              <div class="viz" data-role="viz"></div>
+              <div class="legend">
+                <span><i class="line" style="--k: var(--c-src)"></i>source detector</span>
+                <span><i class="line" style="--k: var(--c-st)"></i>self-training</span>
+                <span><i class="line" style="--k: var(--c-ours)"></i>TRACE</span>
+                <span><svg viewBox="0 0 16 12" style="width:16px"><path d="M0 6 H16" stroke="#868b8e" stroke-width="1.4" stroke-dasharray="3 2"/></svg>annotated fish per frame</span>
+              </div>
+              <figcaption>Vertical lines are the tracker's gates. Switch to <i>after GATER</i> and the adapted curves meet the source's at both gates. Drag the plot or the slider to read another threshold.</figcaption>
+            </figure>
+
+            <h4 id="calibrators">How does the remap compare with other calibrators?</h4>
+            <p>Three standard calibrators are fit on target labels, which source-free adaptation does not have. They are a ceiling. Two others, like ours, need no labels.</p>
+            <figure id="fig-calibrators">
+              <p class="fig-title">Calibration error after each calibrator</p>
+              <p class="fig-sub" data-role="sub"></p>
+              <div class="controls">
+                <span class="ctl-label">Dataset</span>
+                <span class="seg" data-role="ds">
+                  <button class="btn is-active" type="button" data-ds="CFC22">CFC22</button>
+                  <button class="btn" type="button" data-ds="Fluo-N2DL-HeLa">Fluo-N2DL-HeLa</button>
+                  <button class="btn" type="button" data-ds="AnimalTrack">AnimalTrack</button>
+                </span>
+                <span class="ctl-label" style="margin-left:6px">Detector from</span>
+                <span class="seg" data-role="exp"></span>
+              </div>
+              <div class="viz" data-role="viz"></div>
+              <figcaption>D-ECE on the target test set, with the shared Deformable DETR source. Lower is better. The label-fit calibrators are fit on one half of the target detections and applied to the other.
+                Matched-density temperature often has no solution, and the scores are then left as they are.</figcaption>
+            </figure>
+            <ul class="plain">
+              <li><b>Among label-free calibrators, ours and the quantile map lead.</b> Averaged over the adapted detectors, ours is lowest on CFC22 and AnimalTrack and the quantile map is lowest on Fluo-N2DL-HeLa.</li>
+              <li><b>Ours often beats temperature scaling fit on target labels.</b> It does on most of the adapted detectors.</li>
+              <li><b>Labels still win.</b> Platt scaling and isotonic regression, fit on target labels, are lower than any label-free calibrator.</li>
+            </ul>
+
+          </section>
+        </section>
+
+        <!-- ================================================================== PART 3 -->
+        <section aria-labelledby="results-heading">
+          <h2 id="results-heading">Results</h2>
+          <div class="metrics" aria-label="The three readings">
+            <div><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V5h4M16 5h4v4M20 15v4h-4M8 19H4v-4"/><rect x="8.5" y="9" width="7" height="6" rx="1"/></svg><b>Detection</b><span>mAP<sub>50</sub>. Are the boxes ranked well? Higher is better.</span></div>
+            <div><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3.5V20h16.5"/><path d="M4 20L20 4" stroke-dasharray="2 2.6"/><path d="M4 20C12 19 17 14 20 4"/></svg><b>Calibration</b><span>D-ECE <a class="cite" href="#ref-dece">[6]</a>. Do the scores mean what they say? Lower is better.</span></div>
+            <div><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17c4.5 0 3.5-8.5 8-8.5s3.5 5.5 8 3.500"/><circle cx="4" cy="17" r="1.7" fill="#fff"/><circle cx="12" cy="8.5" r="1.7" fill="#fff"/><circle cx="20" cy="12" r="2.3" fill="currentColor"/></svg><b>Tracking</b><span>HOTA <a class="cite" href="#ref-hota">[5]</a> with ByteTrack <a class="cite" href="#ref-bytetrack">[4]</a>. Are the tracks right? Higher is better.</span></div>
+          </div>
+
+          <section class="subsection" id="ablation">
+            <h3>Which component adds what?</h3>
+            <p>Each experiment adds one component to the one before it. Source, then self-training, then persistence (trajectory-only), then the count read from trajectories (TRACE-U) or from an annotation (TRACE).</p>
+
+            <figure id="fig-ablation">
+              <p class="fig-title">Does each experiment beat the source detector?</p>
+              <p class="fig-sub" data-role="sub"></p>
+              <div class="controls">
+                <span class="ctl-label">Dataset</span>
+                <span class="seg" data-role="ds">
+                  <button class="btn is-active" type="button" data-ds="CFC22">CFC22</button>
+                  <button class="btn" type="button" data-ds="Fluo-N2DL-HeLa">Fluo-N2DL-HeLa</button>
+                  <button class="btn" type="button" data-ds="AnimalTrack">AnimalTrack</button>
+                </span>
+                <span class="ctl-label" style="margin-left:6px">Detector</span>
+                <span class="seg" data-role="det">
+                  <button class="btn" type="button" data-det="YOLOv5">YOLOv5</button>
+                  <button class="btn is-active" type="button" data-det="Def-DETR">Def-DETR</button>
+                </span>
+                <span class="ctl-label" style="margin-left:6px">Scores</span>
+                <span class="seg" data-role="mode">
+                  <button class="btn" type="button" data-mode="raw">as adapted</button>
+                  <button class="btn is-active" type="button" data-mode="gater">after GATER</button>
+                </span>
+              </div>
+              <div class="viz" data-role="viz"></div>
+              <div class="legend">
+                <span><i class="sq" style="--k: var(--c-good)"></i>better than the source</span>
+                <span><i class="sq" style="--k: var(--c-false)"></i>worse than the source</span>
+                <span><svg viewBox="0 0 16 12" style="width:16px"><path d="M8 0 V12" stroke="#55595c" stroke-width="1.6"/></svg>the source detector</span>
+              </div>
+              <details class="table-view">
+                <summary>Show the numbers as a table</summary>
+                <div class="table-wrap" data-role="table"></div>
+              </details>
+              <figcaption>The first row of each panel is the source detector before adaptation. Each bar starts at that value and ends at the experiment's. Fluo-N2DL-HeLa has no TRACE row. Its adaptation videos are unlabelled, so there is no annotated count to train on, and TRACE-U is its count experiment. Single runs, read at the final epoch.</figcaption>
+            </figure>
+
+            <ul class="plain">
+              <li><b>Self-training improves detection when its labels are clean.</b> Where they are mostly clutter, mAP<sub>50</sub> falls.</li>
+              <li><b>Persistence improves calibration.</b> It keeps the detection gain on nearly every pair and lowers D-ECE wherever self-training raised it.</li>
+              <li><b>The count helps when clutter persists.</b> On CFC22 with Deformable DETR, only TRACE beats the source on detection and tracking.</li>
+              <li><b>The remap restores calibration.</b> Every adapted D-ECE returns close to its source's.</li>
+            </ul>
+          </section>
+
+          <section class="subsection" id="others">
+            <h3>Other methods on the same detector</h3>
+            <p>Six source-free methods, ported onto one shared Deformable DETR source and read through the same chain. They are
+              MIC <a class="cite" href="#ref-mic">[10]</a>, TITAN <a class="cite" href="#ref-titan">[11]</a>, DDT <a class="cite" href="#ref-ddt">[12]</a>, WSCo <a class="cite" href="#ref-wsco">[13]</a>, Adaptive Teacher <a class="cite" href="#ref-at">[14]</a> and CGSA <a class="cite" href="#ref-cgsa">[15]</a>.</p>
+
+            <figure id="fig-others">
+              <p class="fig-title">Detection against tracking, all methods after GATER</p>
+              <p class="fig-sub" data-role="sub"></p>
+              <div class="controls">
+                <span class="ctl-label">Dataset</span>
+                <span class="seg" data-role="ds">
+                  <button class="btn is-active" type="button" data-ds="CFC22">CFC22</button>
+                  <button class="btn" type="button" data-ds="Fluo-N2DL-HeLa">Fluo-N2DL-HeLa</button>
+                  <button class="btn" type="button" data-ds="AnimalTrack">AnimalTrack</button>
+                </span>
+              </div>
+              <div class="viz" data-role="viz"></div>
+              <div class="legend">
+                <span><svg viewBox="0 0 12 12"><path d="M2 2 L10 10 M10 2 L2 10" stroke="#111" stroke-width="2" stroke-linecap="round"/></svg>source detector</span>
+                <span><svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" fill="#2a78d6"/></svg>ours</span>
+                <span><svg viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.2" fill="#1baf7a"/></svg>other source-free methods</span>
+              </div>
+              <p class="status" data-role="status"></p>
+              <details class="table-view">
+                <summary>Show the numbers as a table</summary>
+                <div class="table-wrap" data-role="table"></div>
+              </details>
+              <figcaption>Up and to the right of the dashed lines beats the source on both. AT-SF is source-free Adaptive Teacher. CGSA collapsed on two datasets and is not drawn.</figcaption>
+            </figure>
+
+            <ul class="plain">
+              <li><b>On low-SNR video, ours leads.</b> TRACE is best on CFC22 and trajectory-only is best on Fluo-N2DL-HeLa.</li>
+              <li><b>On higher-SNR video, the others lead.</b> AnimalTrack's labels are mostly right and miss many of the animals. Persistence cannot add them.</li>
+              <li><b>Some reported tracking gains are calibration effects.</b> On AnimalTrack, HOTA barely follows mAP<sub>50</sub> at the frozen gates and follows it closely at a matched density.</li>
+            </ul>
+
+            <h4 id="count-others">Does a count help the other methods?</h4>
+            <p>We add TRACE's count loss to each method's own objective and change nothing else.</p>
+            <figure id="fig-count">
+              <p class="fig-title">What the count loss changes, method by method</p>
+              <p class="fig-sub" data-role="sub"></p>
+              <div class="controls">
+                <span class="ctl-label">Reading</span>
+                <span class="seg" data-role="mode">
+                  <button class="btn is-active" type="button" data-mode="map_gater">detection, mAP<sub>50</sub></button>
+                  <button class="btn" type="button" data-mode="hota_matched">tracking, HOTA</button>
+                </span>
+              </div>
+              <div class="viz" data-role="viz"></div>
+              <div class="legend">
+                <span><i class="sq" style="--k: var(--c-good)"></i>better with the count</span>
+                <span><i class="sq" style="--k: var(--c-false)"></i>worse with the count</span>
+              </div>
+              <figcaption>Each bar is the method with the count loss minus the same method without it, both after GATER. The numbers beside each bar are without and with the count. On CFC22 and AnimalTrack the count is annotated. The videos Fluo-N2DL-HeLa adapts on are unlabelled, so no annotated count exists there. Its panel adds the count of the source detector's own trajectories instead, the count TRACE-U uses.</figcaption>
+            </figure>
+            <ul class="plain">
+              <li><b>On CFC22 the count helps.</b> It raises detection for MIC, TITAN, DDT and AT-SF. WSCo falls sharply.</li>
+              <li><b>On Fluo-N2DL-HeLa an estimated count helps two methods.</b> TITAN and DDT gain in tracking, and TITAN in detection too. MIC, AT-SF and WSCo fall in mAP<sub>50</sub>.</li>
+              <li><b>On AnimalTrack, the count does not help.</b> mAP<sub>50</sub> scores drop slightly for every method because there is little clutter for a count to filter.</li>
+            </ul>
+          </section>
+
+          <section class="subsection" id="limits">
+            <h3>Limits</h3>
+            <ul class="plain">
+              <li><b>Single runs at fixed epochs.</b> No label selects a model, so each method is read at the end of its schedule.</li>
+              <li><b>The remap cannot beat the source's calibration.</b> If the source misses objects, copying its density drops true detections.</li>
+              <li><b>Clutter that persists is learned.</b> Sonar near-field noise and nuclei cut by a tile border form long false tracks.</li>
+              <li><b>Persistence cannot add missed objects.</b> It removes false labels only.</li>
+            </ul>
+          </section>
+        </section>
+
+        <!-- ================================================================== CODE -->
+        <section aria-labelledby="get-code">
+          <h2 id="get-code">Get the code</h2>
+          <div class="cards">
+            <a class="card" href="https://github.com/suzanne-stathatos/TrajectoryOD/tree/main#readme" id="card-code"><b>Code</b><em>github.com/suzanne-stathatos/TrajectoryOD</em></a>
+            <div class="card soon" id="card-paper"><b>Paper</b><em>arXiv link coming soon</em></div>
+          </div>
+          <div class="citation">
+<pre>git clone https://github.com/suzanne-stathatos/TrajectoryOD && cd TrajectoryOD
+bash third_party/setup_third_party.sh       # Deformable DETR and TrackEval
+bash setup/download_data.sh ctc             # or cfc22, animaltrack</pre>
+          </div>
+          <p>The <a href="https://github.com/suzanne-stathatos/TrajectoryOD/tree/main#readme">README of the repository</a> has the full directions for reproducing the results.</p>
+        </section>
+
+        <section aria-labelledby="takeaways">
+          <h2 id="takeaways">Takeaways</h2>
+          <ul class="plain">
+            <li><b>Report calibration beside tracking.</b> A detector can gain mAP and lose tracks.</li>
+            <li><b>Time is a label-free supervisor.</b> Persistence keeps the detection gain and removes most of the score drift.</li>
+            <li><b>A density is enough to realign a detector.</b> Matching the source's boxes per frame restores calibration with no labels.</li>
+            <li><b>Compare tracking at a matched density.</b> Otherwise part of the difference is where the scores happen to sit.</li>
+          </ul>
+          <p>If you use this work, please cite the paper.</p>
+          <div class="citation">
+            <button class="btn" type="button" id="copy-bib" aria-label="Copy BibTeX citation">Copy</button>
+<pre id="bibtex">@article{stathatos2026calibration,
+  title   = {Calibration-Preserving Source-Free Detector Adaptation
+             for Detection and Tracking in Low-{SNR} Video},
+  author  = {Stathatos, Suzanne and Marks, Markus and Hobley, Michael and Perona, Pietro},
+  journal = {arXiv preprint},
+  year    = {2026}
+}</pre>
+          </div>
+        </section>
+
+        <section aria-labelledby="references">
+          <h2 id="references">References</h2>
+          <ol class="refs">
+            <li id="ref-cfc22">J. Kay, P. Kulits, S. Stathatos, S. Deng, E. Young, S. Beery, G. Van Horn and P. Perona.
+              <a href="https://arxiv.org/abs/2207.09295">The Caltech Fish Counting Dataset: A Benchmark for Multiple-Object Tracking and Counting</a>. 2022.</li>
+            <li id="ref-ctc">M. Maška, V. Ulman, P. Delgado-Rodriguez and others.
+              <a href="https://doi.org/10.1038/s41592-023-01879-y">The Cell Tracking Challenge: 10 years of objective benchmarking</a>. Nature Methods, 2023.</li>
+            <li id="ref-animaltrack">L. Zhang, J. Gao, Z. Xiao and H. Fan.
+              <a href="https://arxiv.org/abs/2205.00158">AnimalTrack: A Benchmark for Multi-Animal Tracking in the Wild</a>. IJCV, 2023.</li>
+            <li id="ref-bytetrack">Y. Zhang, P. Sun, Y. Jiang, D. Yu, F. Weng, Z. Yuan, P. Luo, W. Liu and X. Wang.
+              <a href="https://arxiv.org/abs/2110.06864">ByteTrack: Multi-Object Tracking by Associating Every Detection Box</a>. 2022.</li>
+            <li id="ref-hota">J. Luiten, A. Ošep, P. Dendorfer, P. Torr, A. Geiger, L. Leal-Taixé and B. Leibe.
+              <a href="https://arxiv.org/abs/2009.07736">HOTA: A Higher Order Metric for Evaluating Multi-object Tracking</a>. IJCV, 2021.</li>
+            <li id="ref-dece">F. Küppers, J. Kronenberger, A. Shantia and A. Haselhoff.
+              <a href="https://arxiv.org/abs/2004.13546">Multivariate Confidence Calibration for Object Detection</a>. 2020.</li>
+            <li id="ref-yolov5">G. Jocher. <a href="https://github.com/ultralytics/yolov5">YOLOv5</a>. 2020.</li>
+            <li id="ref-ddetr">X. Zhu, W. Su, L. Lu, B. Li, X. Wang and J. Dai.
+              <a href="https://arxiv.org/abs/2010.04159">Deformable DETR: Deformable Transformers for End-to-End Object Detection</a>. 2021.</li>
+            <li id="ref-seqnms">W. Han, P. Khorrami, T. Le Paine, P. Ramachandran, M. Babaeizadeh, H. Shi, J. Li, S. Yan and T. S. Huang.
+              <a href="https://arxiv.org/abs/1602.08465">Seq-NMS for Video Object Detection</a>. arXiv:1602.08465, 2016.</li>
+            <li id="ref-mic">L. Hoyer, D. Dai, H. Wang and L. Van Gool.
+              <a href="https://arxiv.org/abs/2212.01322">MIC: Masked Image Consistency for Context-Enhanced Domain Adaptation</a>. 2023.</li>
+            <li id="ref-titan">T. Ashraf and J. Bashir. <a href="https://arxiv.org/abs/2506.21484">TITAN: Query-Token based Domain Adaptive Adversarial Learning</a>. 2025.</li>
+            <li id="ref-ddt">Q. He, X. Wu, J.-Y. He and S. Li. <a href="https://github.com/qih96/DDT">Dual-Rate Dynamic Teacher for Source-Free Domain Adaptive Object Detection</a>. 2025.</li>
+            <li id="ref-wsco">S. Tang, J. Yang, M. Ye, B. Wang, Y. Gan and X. Zhu.
+              <a href="https://arxiv.org/abs/2410.05557">Source-Free Domain Adaptive Object Detection with Semantics Compensation</a>. Pattern Recognition, 2026.</li>
+            <li id="ref-at">Y.-J. Li, X. Dai, C.-Y. Ma, Y.-C. Liu, K. Chen, B. Wu, Z. He, K. Kitani and P. Vajda.
+              <a href="https://arxiv.org/abs/2111.13216">Cross-Domain Adaptive Teacher for Object Detection</a>. 2022.</li>
+            <li id="ref-cgsa">B. Dai, Z. Fan, Z. Qi, M. Lou and Y. Yu. <a href="https://arxiv.org/abs/2602.22621">CGSA: Class-Guided Slot-Aware Adaptation for Source-Free Object Detection</a>. 2026.</li>
+          </ol>
+        </section>
+      </article>
+    </main>
+    <footer>
+      <article>TRACE, trajectory- and count-constrained self-training, and GATER, gate-aligned test-time re-scoring.</article>
+      <article>This page uses the website template of <a href="https://glab-caltech.github.io/expertlens/">ExpertLens</a>.</article>
+    </footer>
+  </div>
+  <script src="static/data/trace-data.js?v=3"></script>
+  <script src="static/data/trace-media.js?v=2"></script>
+  <script src="static/data/trace-teaser.js?v=4"></script>
+  <script src="static/js/site.js?v=11"></script>
+</body>
+</html>
