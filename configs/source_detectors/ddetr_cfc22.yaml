@@ -1,0 +1,20 @@
+# Deformable DETR (ResNet-50) source detector, CFC22 (trained on kenai-train).
+# Supervised stage 1 of the DDT code base (third_party/DDT/main.py --mode single_domain).
+# Train with:   bash experiments/train_source_ddetr.sh cfc22   (reads this file and passes every key to main.py)
+# Each key below is a main.py flag of the same name. ${DATA_ROOT} is set in paths.sh.
+mode: single_domain
+backbone: resnet50
+num_encoder_layers: 6
+num_decoder_layers: 6
+num_classes: 1
+dropout: 0.1
+data_root: ${DATA_ROOT}/CFC22_COCO
+source_dataset: cfc22
+target_dataset: cfc22
+batch_size: 2
+eval_batch_size: 2
+lr: 2.0e-4
+lr_backbone: 2.0e-5
+lr_linear_proj: 2.0e-5
+epoch: 50
+epoch_lr_drop: 40

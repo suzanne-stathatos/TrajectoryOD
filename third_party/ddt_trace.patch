@@ -1,0 +1,2352 @@
+diff --git a/build_modules.py b/build_modules.py
+index bf0bf58..ca4f0d4 100644
+--- a/build_modules.py
++++ b/build_modules.py
+@@ -26,36 +26,77 @@ def build_sampler(args, dataset, split):
+     return batch_sampler
+ 
+ 
++def _target_overrides(args, domain, split):
++    """Explicit --target_(val_)ann/img (or --source_ann/img) paths override the dataset registry."""
++    if domain == 'source' and split == 'train':
++        return (getattr(args, 'source_ann', '') or None,
++                getattr(args, 'source_img', '') or None)
++    if domain != 'target':
++        return None, None
++    if split == 'train':
++        return (getattr(args, 'target_ann', '') or None,
++                getattr(args, 'target_img', '') or None)
++    return (getattr(args, 'target_val_ann', '') or None,
++            getattr(args, 'target_val_img', '') or None)
++
++
+ def build_dataloader(args, dataset_name, domain, split, trans):
++    ann_file, img_dir = _target_overrides(args, domain, split)
+     dataset = CocoStyleDataset(root_dir=args.data_root,
+                                dataset_name=dataset_name,
+                                domain=domain,
+                                split=split,
+-                               transforms=trans)
++                               transforms=trans,
++                               ann_file=ann_file,
++                               img_dir=img_dir)
+     batch_sampler = build_sampler(args, dataset, split)
++    use_persistent = args.num_workers > 0
+     data_loader = DataLoader(dataset=dataset,
+                              batch_sampler=batch_sampler,
+                              collate_fn=CocoStyleDataset.collate_fn,
+-                             num_workers=args.num_workers)
++                             num_workers=args.num_workers,
++                             timeout=120 if args.num_workers > 0 else 0,
++                             persistent_workers=use_persistent)
+     return data_loader
+ 
+ 
+-def build_dataloader_teaching(args, dataset_name, domain, split):
++def build_dataloader_teaching(args, dataset_name, domain, split, pseudo_gt=None):
++    ann_file, img_dir = _target_overrides(args, domain, split)
+     dataset = CocoStyleDatasetTeaching(root_dir=args.data_root,
+                                        dataset_name=dataset_name,
+                                        domain=domain,
+                                        split=split,
+                                        weak_aug=weak_aug,
+                                        strong_aug=strong_aug,
+-                                       final_trans=base_trans)
++                                       final_trans=base_trans,
++                                       ann_file=ann_file,
++                                       img_dir=img_dir,
++                                       pseudo_gt=pseudo_gt)
+     batch_sampler = build_sampler(args, dataset, split)
++    use_persistent = args.num_workers > 0
+     data_loader = DataLoader(dataset=dataset,
+                              batch_sampler=batch_sampler,
+                              collate_fn=CocoStyleDatasetTeaching.collate_fn_teaching,
+-                             num_workers=args.num_workers)
++                             num_workers=args.num_workers,
++                             timeout=120 if args.num_workers > 0 else 0,
++                             persistent_workers=use_persistent)
+     return data_loader
+ 
+ 
++def build_partition_loader(args, teaching_dataset):
++    """
++    Sequential, non-distributed loader over the teaching dataset for the TITAN
++    variance partition. Deterministic order so every rank derives the same
++    ranking (world_size == 1 in all current run scripts).
++    """
++    return DataLoader(dataset=teaching_dataset,
++                      batch_size=args.eval_batch_size,
++                      shuffle=False,
++                      collate_fn=CocoStyleDatasetTeaching.collate_fn_teaching,
++                      num_workers=args.num_workers,
++                      timeout=120 if args.num_workers > 0 else 0)
++
++
+ def build_model(args, device):
+     if args.backbone == 'resnet50':
+         backbone = ResNet50MultiScale()
+@@ -80,7 +121,8 @@ def build_model(args, device):
+         transformer=transformer,
+         num_classes=args.num_classes,
+         num_queries=args.num_queries,
+-        num_feature_levels=args.num_feature_levels
++        num_feature_levels=args.num_feature_levels,
++        hsa_slots=getattr(args, 'hsa_slots', 0),
+     )
+     model.to(device)
+     return model
+diff --git a/datasets/augmentations.py b/datasets/augmentations.py
+index 3b06cdf..1b7f169 100644
+--- a/datasets/augmentations.py
++++ b/datasets/augmentations.py
+@@ -1,64 +1,74 @@
+-from .transforms import *
+-
+-
+-base_trans = ComposeImgAnno([
+-    ToTensorImgAnno(),
+-    NormalizeImgAnno()
+-])
+-
+-
+-val_trans = ComposeImgAnno([
+-    ResizeImgAnno(size=800, max_size=1332),
+-    base_trans
+-])
+-
+-
+-train_trans = ComposeImgAnno([
+-    RandomHorizontalFlipImgAnno(),
+-    RandomSelectImgAnno(
+-        RandomResizeImgAnno(sizes=[480, 512, 544, 576, 608, 640, 672], max_size=1333),
+-        ComposeImgAnno([
+-            RandomResizeImgAnno(sizes=[400, 500, 600], max_size=1333),
+-            RandomSizeCropImgAnno(256, 600), # 384
+-            RandomResizeImgAnno(sizes=[480, 512, 544, 576, 608, 640, 672], max_size=1333),
+-        ])
+-    ),
+-    base_trans
+-])
+-
+-
+-weak_aug = ComposeImgAnno([
+-    RandomHorizontalFlipImgAnno(p=0.5),
+-    ResizeImgAnno(size=800, max_size=1333)
+-])
+-
+-
+-weak_trans = ComposeImgAnno([
+-    weak_aug,
+-    base_trans
+-])
+-
+-
+-strong_aug = ComposeImgAnno([
+-    RandomApplyImgAnno(
+-        [ColorJitterImgAnno(0.4, 0.4, 0.4, 0.1)], p=0.8
+-    ),
+-    RandomGrayScaleImgAnno(p=0.2),
+-    RandomApplyImgAnno(
+-        [GaussianBlurImgAnno([0.1, 2.0])], p=0.5
+-    )
+-])
+-
+-
+-strong_trans = ComposeImgAnno([
+-    weak_aug,
+-    RandomApplyImgAnno(
+-        [ColorJitterImgAnno(0.4, 0.4, 0.4, 0.1)], p=0.8
+-    ),
+-    RandomGrayScaleImgAnno(p=0.2),
+-    RandomApplyImgAnno(
+-        [GaussianBlurImgAnno([0.1, 2.0])], p=0.5
+-    ),
+-    ToTensorImgAnno(),
+-    NormalizeImgAnno()
+-])
++from .transforms import *
++import os
++
++# Input resolution of the teaching pipelines (weak/strong views and evaluation). Defaults are DDT's
++# (short edge 800, long edge <= 1333). DDT_SHORT_EDGE and DDT_MAX_SIZE override it so that
++# the ported methods train and are evaluated at the same resolution as the TRACE Def-DETR arm on that
++# dataset. The multi-scale source-training sizes scale with the same factor.
++_S = int(os.environ.get("DDT_SHORT_EDGE", "800"))
++_M = int(os.environ.get("DDT_MAX_SIZE", "1333"))
++_k = _S / 800.0
++_ms = lambda xs: [int(round(x * _k)) for x in xs]
++
++
++base_trans = ComposeImgAnno([
++    ToTensorImgAnno(),
++    NormalizeImgAnno()
++])
++
++
++val_trans = ComposeImgAnno([
++    ResizeImgAnno(size=_S, max_size=min(_M, 1332) if _S == 800 else _M),
++    base_trans
++])
++
++
++train_trans = ComposeImgAnno([
++    RandomHorizontalFlipImgAnno(),
++    RandomSelectImgAnno(
++        RandomResizeImgAnno(sizes=_ms([480, 512, 544, 576, 608, 640, 672]), max_size=_M),
++        ComposeImgAnno([
++            RandomResizeImgAnno(sizes=_ms([400, 500, 600]), max_size=_M),
++            RandomSizeCropImgAnno(int(round(256 * _k)), int(round(600 * _k))), # 384
++            RandomResizeImgAnno(sizes=_ms([480, 512, 544, 576, 608, 640, 672]), max_size=_M),
++        ])
++    ),
++    base_trans
++])
++
++
++weak_aug = ComposeImgAnno([
++    RandomHorizontalFlipImgAnno(p=0.5),
++    ResizeImgAnno(size=_S, max_size=_M)
++])
++
++
++weak_trans = ComposeImgAnno([
++    weak_aug,
++    base_trans
++])
++
++
++strong_aug = ComposeImgAnno([
++    RandomApplyImgAnno(
++        [ColorJitterImgAnno(0.4, 0.4, 0.4, 0.1)], p=0.8
++    ),
++    RandomGrayScaleImgAnno(p=0.2),
++    RandomApplyImgAnno(
++        [GaussianBlurImgAnno([0.1, 2.0])], p=0.5
++    )
++])
++
++
++strong_trans = ComposeImgAnno([
++    weak_aug,
++    RandomApplyImgAnno(
++        [ColorJitterImgAnno(0.4, 0.4, 0.4, 0.1)], p=0.8
++    ),
++    RandomGrayScaleImgAnno(p=0.2),
++    RandomApplyImgAnno(
++        [GaussianBlurImgAnno([0.1, 2.0])], p=0.5
++    ),
++    ToTensorImgAnno(),
++    NormalizeImgAnno()
++])
+diff --git a/datasets/coco_eval.py b/datasets/coco_eval.py
+index 3e1ab52..2251285 100644
+--- a/datasets/coco_eval.py
++++ b/datasets/coco_eval.py
+@@ -60,7 +60,9 @@ class CocoEval(COCOeval):
+                 print('Mean Average Precision (mAP) @ [ IoU='
+                       + iou_str + ' | area=' + area_rng + ' | max_dets=' + str(max_dets) + ' ] = ' + str(mean_ap))
+                 for i, ap in enumerate(aps):
+-                    print('\tAP of category [' + self.cocoGt.cats[i + 1]['name'] + ']:\t\t' + str(ap))
++                    # K axis of the precision array follows p.catIds order;
++                    # look names up by actual category id (0- or 1-indexed).
++                    print('\tAP of category [' + self.cocoGt.cats[p.catIds[i]]['name'] + ']:\t\t' + str(ap))
+             return aps
+ 
+         if not self.eval:
+@@ -76,6 +78,8 @@ class CocoEvaluator:
+         self.coco_eval = CocoEval(coco_gt)
+         self.img_ids = []
+         self.eval_imgs = []
++        # Inverse of the dataset's contiguous-label mapping: model label -> raw category_id
++        self.label2cat = {i: cat_id for i, cat_id in enumerate(sorted(coco_gt.getCatIds()))}
+ 
+     def update(self, predictions):
+         img_ids = list(np.unique(list(predictions.keys())))
+@@ -104,8 +108,7 @@ class CocoEvaluator:
+     def summarize(self, if_print=True):
+         return self.coco_eval.summarize_ap(if_print)
+ 
+-    @staticmethod
+-    def prepare_for_coco_detection(predictions):
++    def prepare_for_coco_detection(self, predictions):
+         coco_results = []
+         for original_id, prediction in predictions.items():
+             if len(prediction) == 0:
+@@ -115,7 +118,9 @@ class CocoEvaluator:
+             scores = prediction["scores"].tolist()
+             labels = prediction["labels"].tolist()
+             coco_results.extend([
+-                {"image_id": original_id, "category_id": labels[k], "bbox": box, "score": scores[k]}
++                {"image_id": original_id,
++                 "category_id": self.label2cat.get(labels[k], labels[k]),
++                 "bbox": box, "score": scores[k]}
+                 for k, box in enumerate(boxes)
+             ])
+         return coco_results
+diff --git a/datasets/coco_style_dataset.py b/datasets/coco_style_dataset.py
+index a02f33f..bcc5f1c 100644
+--- a/datasets/coco_style_dataset.py
++++ b/datasets/coco_style_dataset.py
+@@ -20,6 +20,25 @@ class CocoStyleDataset(CocoDetection):
+         'sim10k': {
+             'train': 'sim10k/JPEGImages'
+         },
++        'animaltrack_src': {
++            'train': 'images/train', 'val': 'images/val',
++        },
++        'animaltrack_tgt': {
++            'train': 'images/test', 'val': 'images/test',
++        },
++        'cfc22': {
++            'train': 'images/train', 'val': 'images/val',
++        },
++        # Microscopy pair: Fluo-N2DH-SIM+ source, temporal 80/20 split
++        # (setup/setup_CTC.py --src-split 0.2); data_root = .../Data/CTC_COCO/Fluo-N2DH-SIM+
++        'ctc_simplus': {
++            'train': 'images/train', 'val': 'images/val',
++        },
++        # Fluo-N2DL-HeLa target, 3x2 tiles, INDUCTIVE split: train = the unlabelled adapt tiles
++        # (images-only json), val = the labelled eval tiles. data_root = .../Data/CTC_COCO/Fluo-N2DL-HeLa_t3x2
++        'ctc_hela': {
++            'train': 'images/adapt', 'val': 'images/eval',
++        },
+     }
+     anno_files = {
+         'cityscapes': {
+@@ -49,6 +68,56 @@ class CocoStyleDataset(CocoDetection):
+                 'train': 'sim10k/annotations/sim10k_train_cocostyle.json',
+             },
+         },
++        'animaltrack_src': {
++            'source': {
++                'train': 'annotations/train.json',
++                'val': 'annotations/val.json',
++            },
++            'target': {
++                'train': 'annotations/train.json',
++                'val': 'annotations/val.json',
++            },
++        },
++        'animaltrack_tgt': {
++            'source': {
++                'train': 'annotations/test.json',
++                'val': 'annotations/test.json',
++            },
++            'target': {
++                'train': 'annotations/test.json',
++                'val': 'annotations/test.json',
++            },
++        },
++        'cfc22': {
++            'source': {
++                'train': 'annotations/train.json',
++                'val': 'annotations/val.json',
++            },
++            'target': {
++                'train': 'annotations/train.json',
++                'val': 'annotations/val.json',
++            },
++        },
++        'ctc_simplus': {
++            'source': {
++                'train': 'annotations/train.json',
++                'val': 'annotations/val.json',
++            },
++            'target': {
++                'train': 'annotations/train.json',
++                'val': 'annotations/val.json',
++            },
++        },
++        'ctc_hela': {
++            'source': {
++                'train': 'annotations/adapt.json',
++                'val': 'annotations/eval.json',
++            },
++            'target': {
++                'train': 'annotations/adapt.json',
++                'val': 'annotations/eval.json',
++            },
++        },
+     }
+ 
+     def __init__(self,
+@@ -56,15 +125,24 @@ class CocoStyleDataset(CocoDetection):
+                  dataset_name: str,
+                  domain: str,
+                  split: str,
+-                 transforms: Optional[Callable] = None):
+-        # dataset_root = os.path.join(root_dir, dataset_name)
+-        img_dir = os.path.join(root_dir, self.img_dirs[dataset_name][split])
+-        self.anno_file = os.path.join(root_dir, self.anno_files[dataset_name][domain][split])
++                 transforms: Optional[Callable] = None,
++                 ann_file: Optional[str] = None,
++                 img_dir: Optional[str] = None):
++        # Explicit ann_file/img_dir override the registry (used to point the
++        # target domain at a split the registry does not cover, e.g. test).
++        if img_dir is None:
++            img_dir = os.path.join(root_dir, self.img_dirs[dataset_name][split])
++        if ann_file is None:
++            ann_file = os.path.join(root_dir, self.anno_files[dataset_name][domain][split])
++        self.anno_file = ann_file
+         super(CocoStyleDataset, self).__init__(root=img_dir, annFile=self.anno_file, transforms=transforms)
+         self.split = split
++        # Map raw COCO category ids to contiguous 0-based labels so that both
++        # 0-indexed and 1-indexed (cfc22) annotation files train
++        # correctly with num_classes == number of categories.
++        self.cat2label = {cat_id: i for i, cat_id in enumerate(sorted(self.coco.getCatIds()))}
+ 
+-    @staticmethod
+-    def convert(image_id, image, annotation):
++    def convert(self, image_id, image, annotation):
+         w, h = image.size
+         anno = [obj for obj in annotation if 'iscrowd' not in obj or obj['iscrowd'] == 0]
+         boxes = [obj["bbox"] for obj in anno]
+@@ -72,7 +150,7 @@ class CocoStyleDataset(CocoDetection):
+         boxes[:, 2:] += boxes[:, :2]
+         boxes[:, 0::2].clamp_(min=0, max=w)
+         boxes[:, 1::2].clamp_(min=0, max=h)
+-        classes = [obj["category_id"] for obj in anno]
++        classes = [self.cat2label[obj["category_id"]] for obj in anno]
+         classes = torch.tensor(classes, dtype=torch.int64)
+         keep = (boxes[:, 3] > boxes[:, 1]) & (boxes[:, 2] > boxes[:, 0])
+         new_annotation = {
+@@ -131,14 +209,38 @@ class CocoStyleDatasetTeaching(CocoStyleDataset):
+                  split: str,
+                  weak_aug: Callable,
+                  strong_aug: Callable,
+-                 final_trans: Callable):
+-        super(CocoStyleDatasetTeaching, self).__init__(root_dir, dataset_name, domain, split, None)
++                 final_trans: Callable,
++                 ann_file: Optional[str] = None,
++                 img_dir: Optional[str] = None,
++                 pseudo_gt: Optional[dict] = None):
++        super(CocoStyleDatasetTeaching, self).__init__(root_dir, dataset_name, domain, split, None,
++                                                       ann_file=ann_file, img_dir=img_dir)
+         self.weak_aug = weak_aug
+         self.strong_aug = strong_aug
+         self.final_trans = final_trans
++        # MIC / Adaptive-Teacher (source-free conversion): fixed stage-1 pseudo
++        # labels replace the GT in `annotation` so they ride through the same
++        # flip / resize / normalise transforms as real boxes would.
++        # {image_id: (boxes cxcywh normalised [N,4], labels [N])}
++        self.pseudo_gt = pseudo_gt
+ 
+     def __getitem__(self, idx):
+         image, annotation = super(CocoStyleDatasetTeaching, self).__getitem__(idx)
++        if self.pseudo_gt is not None:
++            w, h = image.size
++            pl = self.pseudo_gt.get(int(annotation['image_id'].item()))
++            if pl is None:
++                boxes = torch.zeros((0, 4), dtype=torch.float32)
++                labels = torch.zeros((0,), dtype=torch.int64)
++            else:
++                b = pl[0].clone().float()
++                scale = torch.tensor([w, h, w, h], dtype=torch.float32)
++                cxcy, wh = b[:, :2] * scale[:2], b[:, 2:] * scale[2:]
++                boxes = torch.cat([cxcy - wh / 2, cxcy + wh / 2], dim=1)
++                labels = pl[1].clone().long()
++            annotation = dict(annotation)
++            annotation['boxes'] = boxes
++            annotation['labels'] = labels
+         teacher_image, annotation = self.weak_aug(image, annotation)
+         student_image, _ = self.strong_aug(teacher_image, None)
+         teacher_image, annotation = self.final_trans(teacher_image, annotation)
+diff --git a/engine.py b/engine.py
+index 1c6dd94..7cea032 100644
+--- a/engine.py
++++ b/engine.py
+@@ -28,6 +28,13 @@ from utils.visualizer import COCOVisualizer
+ import torch.nn.functional as F
+ 
+ 
++try:  # installed from third_party/ddt_extra
++    from models.count_port import count_str as _count_str
++except ImportError:
++    def _count_str(stats):
++        return ''
++
++
+ def merge_pseudo_labels(base, aux):
+     mix = []
+     extra = []
+@@ -75,7 +82,8 @@ def train_one_epoch_standard(model: torch.nn.Module,
+                              epoch: int,
+                              clip_max_norm: float = 0.0,
+                              print_freq: int = 20,
+-                             flush: bool = True):
++                             flush: bool = True,
++                             warmup_iters: int = 0):
+     """
+     Train the standard detection model, using only labelled training set source.
+     """
+@@ -84,10 +92,18 @@ def train_one_epoch_standard(model: torch.nn.Module,
+     criterion.train()
+     fetcher = DataPreFetcher(data_loader, device=device)
+     images, masks, annotations = fetcher.next()
++    # Linear lr warmup over the first warmup_iters of epoch 0 (0 = disabled)
++    if warmup_iters > 0 and epoch == 0:
++        for g in optimizer.param_groups:
++            g.setdefault('_base_lr', g['lr'])
+     # Training statistics
+     epoch_loss = torch.zeros(1, dtype=torch.float, device=device, requires_grad=False)
+     epoch_loss_dict = defaultdict(float)
+     for i in range(len(data_loader)):
++        if warmup_iters > 0 and epoch == 0 and i <= warmup_iters:
++            scale = min(1.0, (i + 1) / warmup_iters)
++            for g in optimizer.param_groups:
++                g['lr'] = g['_base_lr'] * scale
+         # Forward
+         out = model(images, masks)
+         # Loss
+@@ -204,6 +220,120 @@ def train_one_epoch_teaching_standard(student_model: torch.nn.Module,
+ 
+ 
+ 
++def train_one_epoch_teaching_titan(student_model: torch.nn.Module,
++                                   teacher_model: torch.nn.Module,
++                                   criterion_pseudo: torch.nn.Module,
++                                   adv_head: torch.nn.Module,
++                                   domain_map: dict,
++                                   target_loader: DataLoader,
++                                   optimizer: torch.optim.Optimizer,
++                                   thresholds: List[float],
++                                   alpha_ema: float,
++                                   device: torch.device,
++                                   epoch: int,
++                                   total_epochs: int,
++                                   clip_max_norm: float = 0.0,
++                                   print_freq: int = 20,
++                                   flush: bool = True,
++                                   fix_update_iter: int = 1,
++                                   count_loss=None,
++                                   count_weight: float = 0.0):
++    """
++    TITAN teaching epoch: mean-teacher pseudo-label self-training plus
++    query-token domain-adversarial alignment between the variance-partitioned
++    source-similar (d=0) and source-dissimilar (d=1) target subsets.
++    domain_map: {image_id: d}. GRL strength follows the DANN warmup schedule.
++    """
++    import math
++    start_time = time.time()
++    student_model.train()
++    teacher_model.train()
++    criterion_pseudo.train()
++    adv_head.train()
++    target_fetcher = DataPreFetcher(target_loader, device=device)
++    target_images, target_masks, annotations = target_fetcher.next()
++    target_teacher_images, target_student_images = target_images[0], target_images[1]
++    epoch_loss = torch.zeros(1, dtype=torch.float, device=device, requires_grad=False)
++    epoch_target_loss_dict = defaultdict(float)
++    total_iters = len(target_loader)
++
++    for iter in range(total_iters):
++        # DANN-style GRL warmup over the whole adaptation schedule
++        p = (epoch * total_iters + iter) / max(1, total_epochs * total_iters)
++        grl_lambda = 2.0 / (1.0 + math.exp(-10.0 * p)) - 1.0
++
++        # Target teacher forward
++        with torch.no_grad():
++            teacher_out = teacher_model(target_teacher_images, target_masks)
++            pseudo_labels = get_pseudo_labels(teacher_out['logit_all'][-1], teacher_out['boxes_all'][-1], thresholds)
++
++        # Target student forward
++        target_student_out = student_model(target_student_images, target_masks)
++        target_loss, target_loss_dict = criterion_pseudo(target_student_out, pseudo_labels)
++
++        # Adversarial domain alignment (unknown ids default to hard: d=1)
++        domain_labels = torch.tensor(
++            [domain_map.get(int(a['image_id'].item()), 1) for a in annotations],
++            dtype=torch.float, device=device)
++        adv_loss, adv_loss_dict = adv_head(target_student_out['inter_memory'],
++                                           target_student_out['inter_object_query'],
++                                           domain_labels,
++                                           token_mask=target_student_out['token_mask'],
++                                           grl_lambda=grl_lambda)
++
++        loss = target_loss + adv_loss
++        # TRACE's per-frame count term (models/count_port.py), student strong view
++        count_stats = {}
++        if count_loss is not None and count_weight > 0:
++            c_loss, count_stats = count_loss(target_student_out['logit_all'][-1], annotations)
++            if c_loss is not None:
++                loss = loss + count_weight * c_loss
++                for k, v in count_stats.items():
++                    epoch_target_loss_dict[k] += v
++
++        # Backward
++        optimizer.zero_grad()
++        loss.backward()
++        if clip_max_norm > 0:
++            torch.nn.utils.clip_grad_norm_(student_model.parameters(), clip_max_norm)
++        optimizer.step()
++
++        epoch_loss += loss.detach()
++        for k, v in target_loss_dict.items():
++            epoch_target_loss_dict[k] += v.detach().cpu().item()
++        for k, v in adv_loss_dict.items():
++            epoch_target_loss_dict[k] += v.cpu().item()
++
++        # EMA teacher update (detector only; adv_head stays student-side)
++        if iter % fix_update_iter == 0:
++            with torch.no_grad():
++                state_dict, student_state_dict = teacher_model.state_dict(), student_model.state_dict()
++                for key, value in state_dict.items():
++                    state_dict[key] = alpha_ema * value + (1 - alpha_ema) * student_state_dict[key].detach()
++                teacher_model.load_state_dict(state_dict)
++
++        # Data pre-fetch
++        target_images, target_masks, next_annotations = target_fetcher.next()
++        if target_images is not None:
++            target_teacher_images, target_student_images = target_images[0], target_images[1]
++            annotations = next_annotations
++
++        if is_main_process() and (iter + 1) % print_freq == 0:
++            print('TITAN epoch ' + str(epoch) + ' : [ ' + str(iter + 1) + '/' + str(total_iters) + ' ] ' +
++                  'total loss: ' + str(loss.detach().cpu().numpy()) +
++                  ' adv: ' + str(adv_loss.detach().cpu().numpy()) +
++                  ' grl_lambda: ' + str(round(grl_lambda, 4)) + _count_str(count_stats), flush=flush)
++
++    epoch_loss /= total_iters
++    for k, v in epoch_target_loss_dict.items():
++        epoch_target_loss_dict[k] /= total_iters
++    end_time = time.time()
++    total_time_str = str(datetime.timedelta(seconds=int(end_time - start_time)))
++    print('TITAN epoch ' + str(epoch) + ' finished. Time cost: ' + total_time_str +
++          ' Epoch loss: ' + str(epoch_loss.detach().cpu().numpy()), flush=flush)
++    return epoch_loss, epoch_target_loss_dict
++
++
+ def train_one_epoch_teaching_mask(student_model: torch.nn.Module,
+                                   teacher_model: torch.nn.Module,
+                                   or_student_model: torch.nn.Module,
+@@ -224,7 +354,9 @@ def train_one_epoch_teaching_mask(student_model: torch.nn.Module,
+                                   fix_update_iter: int = 1,
+                                   amp=False,
+                                   data_loader_val=None,
+-                                  alpha_aema=None):
++                                  alpha_aema=None,
++                                  count_loss=None,
++                                  count_weight: float = 0.0):
+     """
+     Train the student model with the teacher model, using only unlabeled training set target (plus masked target image)
+     """
+@@ -235,10 +367,11 @@ def train_one_epoch_teaching_mask(student_model: torch.nn.Module,
+     criterion_pseudo.train()
+     criterion_pseudo_weak.train()
+     target_fetcher = DataPreFetcher(target_loader, device=device)
+-    target_images, target_masks, _ = target_fetcher.next()
++    target_images, target_masks, annotations = target_fetcher.next()
+     target_teacher_images, target_student_images = target_images[0], target_images[1]
+     # Record epoch losses
+     epoch_loss = torch.zeros(1, dtype=torch.float, device=device, requires_grad=False)
++    count_stats = {}
+     
+     grad_dict = {}
+ 
+@@ -247,7 +380,8 @@ def train_one_epoch_teaching_mask(student_model: torch.nn.Module,
+     total_iters = len(target_loader)
+ 
+     vslzr = COCOVisualizer()
+-    if teacher_model.module.num_classes == 9:
++    _teacher = teacher_model.module if hasattr(teacher_model, 'module') else teacher_model
++    if _teacher.num_classes == 9:
+         category_info = ['none', 'person', 'car', 'train', 'rider', 'truck', 'moto', 'bic', 'bus']
+     else:
+         category_info = ['none',  'car', 'none', 'none']
+@@ -297,6 +431,14 @@ def train_one_epoch_teaching_mask(student_model: torch.nn.Module,
+             masked_target_loss, masked_target_loss_dict = criterion_pseudo(masked_target_student_out, training_labels)
+ 
+             loss = target_loss + coef_masked_img * masked_target_loss
++            # TRACE's per-frame count term (models/count_port.py), student strong (unmasked) view
++            count_stats = {}
++            if count_loss is not None and count_weight > 0:
++                c_loss, count_stats = count_loss(target_student_out['logit_all'][-1], annotations)
++                if c_loss is not None:
++                    loss = loss + count_weight * c_loss
++                    for k, v in count_stats.items():
++                        epoch_target_loss_dict[k] += v
+             # teacher_out = teacher_model(target_teacher_images, target_masks)
+             tea_target_loss, _ = criterion_pseudo_weak(teacher_out, mix_pseudo_labels)
+ 
+@@ -341,14 +483,15 @@ def train_one_epoch_teaching_mask(student_model: torch.nn.Module,
+             grad_dict = {}
+ 
+         # Data pre-fetch
+-        target_images, target_masks, _ = target_fetcher.next()
++        target_images, target_masks, next_annotations = target_fetcher.next()
+         if target_images is not None:
+             target_teacher_images, target_student_images = target_images[0], target_images[1]
++            annotations = next_annotations
+ 
+         # Log
+         if is_main_process() and (iter + 1) % print_freq == 0:
+             print('Teaching epoch ' + str(epoch) + ' : [ ' + str(iter + 1) + '/' + str(total_iters) + ' ] ' +
+-                  'total loss: ' + str(loss.detach().cpu().numpy()), flush=flush)
++                  'total loss: ' + str(loss.detach().cpu().numpy()) + _count_str(count_stats), flush=flush)
+ 
+         # if (iter + 1) % 1000 == 0 and (iter + 1) != 4000:
+         #     ap50_per_class_student, loss_val_student = evaluate(
+diff --git a/main.py b/main.py
+index 3387c76..c7a612d 100644
+--- a/main.py
++++ b/main.py
+@@ -1,4 +1,5 @@
+ import argparse
++import json
+ import random
+ import copy
+ 
+@@ -9,6 +10,11 @@ from torch.nn.parallel import DistributedDataParallel
+ 
+ from engine import *
+ from build_modules import *
++try:  # installed from third_party/ddt_extra (used by the teaching_* modes of other methods)
++    from models.domain_adv import DomainAdversarialHead
++    from models.titan_partition import partition_target_domain
++except ImportError:
++    DomainAdversarialHead = partition_target_domain = None
+ from datasets.augmentations import train_trans, val_trans, strong_trans
+ from utils import get_rank, init_distributed_mode, resume_and_load, save_ckpt
+ import os
+@@ -40,6 +46,8 @@ def get_args_parser(parser):
+     parser.add_argument('--clip_max_norm', default=0.5, type=float, help='gradient clipping max norm')
+     parser.add_argument('--epoch', default=50, type=int)
+     parser.add_argument('--epoch_lr_drop', default=40, type=int)
++    parser.add_argument('--warmup_iters', default=0, type=int,
++                        help='linear lr warmup over the first N iters of epoch 0 (single_domain mode; 0 = off)')
+     # Loss coefficients
+     parser.add_argument('--only_class_loss', action="store_true")  # default: False, when define in config: it is True
+     parser.add_argument('--high_quality_matches', action="store_true")
+@@ -66,21 +74,109 @@ def get_args_parser(parser):
+     parser.add_argument('--gamma_dt', default=0.9, type=float)
+     parser.add_argument('--max_dt', default=0.45, type=float)
+     parser.add_argument('--alpha_aema', default=0.998, type=float)
++    # Explicit target-domain data overrides (bypass the dataset registry)
++    parser.add_argument('--target_ann', default='', type=str)
++    parser.add_argument('--target_img', default='', type=str)
++    parser.add_argument('--target_val_ann', default='', type=str)
++    parser.add_argument('--target_val_img', default='', type=str)
++    # TITAN (query-token domain-adversarial) parameters
++    parser.add_argument('--titan_sigma', default=0.5, type=float,
++                        help='variance-level threshold: rank-normalized v >= sigma => source-similar (d=0)')
++    parser.add_argument('--titan_mc_samples', default=5, type=int)
++    parser.add_argument('--titan_variance', default='aug', type=str, choices=['aug', 'dropout'])
++    parser.add_argument('--titan_dropout_p', default=0.1, type=float)
++    parser.add_argument('--titan_score_thresh', default=0.3, type=float)
++    parser.add_argument('--titan_repartition_every', default=0, type=int,
++                        help='re-run the variance partition every N epochs (0 = once, before training)')
++    parser.add_argument('--titan_partition_load', default='', type=str,
++                        help='path to a previously saved partition json; skips the initial variance passes')
++    parser.add_argument('--lambda_enc', default=1.0, type=float)
++    parser.add_argument('--lambda_dec', default=0.9, type=float)
++    parser.add_argument('--lambda_enc_q', default=0.1, type=float)
++    parser.add_argument('--lambda_dec_q', default=0.1, type=float)
+     # mode settings
+     parser.add_argument("--mode", default="single_domain", type=str,
+                         help="'single_domain' for single domain training,"
+                              "'teaching_standard' for teaching standard process,"
+                              "'teaching_mask' for teaching with mask process,"
++                             "'teaching_titan' for teaching with TITAN query-token adversarial alignment,"
+                              "'eval' for evaluation only.")
+     # Other settings
+     parser.add_argument('--device', default='cuda', type=str)
+     parser.add_argument('--output_dir', default='./output', type=str)
+     parser.add_argument('--random_seed', default=8008, type=int)
+-    parser.add_argument('--num_workers', default=16, type=int)
++    parser.add_argument('--num_workers', default=4, type=int)
+     parser.add_argument('--print_freq', default=100, type=int)
+     parser.add_argument('--flush', default=True, type=bool)
+     parser.add_argument("--resume", default="", type=str)
+ 
++    # ---- same-backbone SFDA ports: teaching_cgsa / teaching_wsco / teaching_mic / teaching_at ----
++    # (see engine_ports.py, models/sfda_ports.py)
++    parser.add_argument('--hsa_slots', default=0, type=int,
++                        help='CGSA port: second-level HSA slots fused into the decoder queries '
++                             '(25 = CGSA; set automatically for --mode teaching_cgsa)')
++    parser.add_argument('--hsa_ckpt', default='', type=str, help='CGSA hsa.pt (DINOSAUR++ weights)')
++    parser.add_argument('--dino_weights', default='', type=str, help='dino_vitbase16_pretrain.pth')
++    parser.add_argument('--hsa_lr', default=1e-5, type=float, help='CGSA dinosaur_lr')
++    parser.add_argument('--cgsa_t_max', default=0.55, type=float)
++    parser.add_argument('--cgsa_t_min', default=0.4, type=float)
++    parser.add_argument('--cgsa_threshold_method', default='cos', type=str)
++    parser.add_argument('--cgsa_burn_epochs', default=0, type=int)
++    parser.add_argument('--cgsa_nms_iou', default=0.5, type=float)
++    parser.add_argument('--cgsa_ema_decay', default=0.9993, type=float)
++    parser.add_argument('--cgsa_ema_per_iter', action='store_true',
++                        help='fix CGSA\'s per-epoch ramped teacher EMA (the "emafix" arm)')
++    parser.add_argument('--cgsa_recon_weight', default=1.0, type=float)
++    parser.add_argument('--cgsa_contrast_weight', default=0.05, type=float)
++    parser.add_argument('--wsco_pl_threshold', default=0.9, type=float)
++    parser.add_argument('--wsco_keep_rate', default=0.9, type=float, help='per-EPOCH teacher EMA keep rate')
++    parser.add_argument('--wsco_topk', default=100, type=int, help='teacher queries used as "proposals"')
++    parser.add_argument('--wsco_cmaweight', default=0.5, type=float)
++    parser.add_argument('--wsco_emaweight', default=0.4, type=float)
++    parser.add_argument('--wsco_cluster_step', default=4, type=int)
++    parser.add_argument('--wsco_temp', default=0.07, type=float)
++    parser.add_argument('--wsco_st_weight', default=1.0, type=float)
++    parser.add_argument('--wsco_unsup_weight', default=0.01, type=float)
++    parser.add_argument('--wsco_grad_weight', default=0.1, type=float)
++    parser.add_argument('--wsco_memory_len', default=10, type=int)
++    parser.add_argument('--wsco_memory_read', default=10, type=int)
++    parser.add_argument('--wsco_no_estimate', action='store_true', help='drop the weak-view consistency terms')
++    parser.add_argument('--fixed_pl_threshold', default=0.7, type=float,
++                        help='stage-1 pseudo-label threshold for MIC / source-free AT (paper: 0.7)')
++    parser.add_argument('--mic_mask_ratio', default=0.5, type=float, help='MIC det config MASKING_RATIO')
++    parser.add_argument('--mic_block_size', default=32, type=int, help='MIC det config MASKING_BLOCK_SIZE')
++    parser.add_argument('--mic_lambda', default=1.0, type=float, help='MIC det config PSEUDO_LABEL_LAMBDA')
++    parser.add_argument('--mic_sup_weight', default=1.0, type=float)
++    parser.add_argument('--at_source_ann', default='', type=str, help='labelled source json (omit = source-free AT)')
++    parser.add_argument('--at_source_img', default='', type=str)
++    parser.add_argument('--at_sup_weight', default=1.0, type=float)
++    parser.add_argument('--at_unsup_weight', default=0.1, type=float)
++    parser.add_argument('--at_dis_weight', default=0.0, type=float)
++    parser.add_argument('--at_burn_up_iters', default=0, type=int)
++    parser.add_argument('--source_ann', default='', type=str)
++    parser.add_argument('--source_img', default='', type=str)
++    parser.add_argument('--save_every', default=5, type=int, help='periodic teacher+student checkpoints')
++    parser.add_argument('--eval_every', default=1, type=int)
++    parser.add_argument('--eval_both', action='store_true', help='evaluate teacher AND student every eval')
++    # ---- TRACE's count term for every teaching mode (models/count_port.py; experiments/count_loss_other_methods) ----
++    parser.add_argument('--count_loss_weight', default=0.0, type=float,
++                        help='> 0 adds TRACE\'s per-frame count loss Huber(sum of top-K confidences, window '
++                             'count) to the student of every teaching mode (tab:lossweights: 5.0 on Def-DETR)')
++    parser.add_argument('--count_window', default=100, type=int, help='frames per count window (TRACE: 100)')
++    parser.add_argument('--count_window_offset', default=0, type=int, help='first frame of the window tiling')
++    parser.add_argument('--count_gate', default=0.1, type=float,
++                        help='detection gate whose box count sets K per frame (TRACE Def-DETR low gate 0.1)')
++    parser.add_argument('--count_topk_floor', default=10, type=int)
++    parser.add_argument('--count_topk_cap', default=100, type=int)
++    parser.add_argument('--count_warmup_epochs', default=10, type=int, help='linear ramp length (TRACE Def-DETR: 10)')
++    parser.add_argument('--count_warmup_start', default=0.05, type=float, help='ramp start fraction (TRACE: 0.05)')
++    parser.add_argument('--count_table', default='', type=str,
++                        help='optional {image_id: count} json replacing the GT-derived window table')
++    parser.add_argument('--port_resume_epoch', default=0, type=int,
++                        help='port modes: resume a timed-out arm from its periodic save model_epoch{N:03d}_{stu,tch}.pth in '
++                             '--output_dir (student + teacher weights; the optimizer moments restart '
++                             'empty). log.jsonl is truncated to N rows.')
++
+ 
+ def set_random_seed(seed):
+     random.seed(seed)
+@@ -116,12 +212,24 @@ def single_domain_training(model, device):
+     criterion = build_criterion(args, device)
+     optimizer = build_optimizer(args, model)
+     lr_scheduler = torch.optim.lr_scheduler.StepLR(optimizer, args.epoch_lr_drop)
+-    # Record the best mAP
++    # Resume from periodic checkpoint if available
++    init_epoch = 0
+     ap50_best = -1.0
+-    for epoch in range(args.epoch):
++    ckpt_path = output_dir / 'checkpoint.pth'
++    if ckpt_path.exists():
++        print(f'Resuming single-domain training from {ckpt_path}', flush=args.flush)
++        ckpt = torch.load(str(ckpt_path), map_location=device)
++        model_to_load = model.module if args.distributed else model
++        model_to_load.load_state_dict(ckpt['model'])
++        optimizer.load_state_dict(ckpt['optimizer'])
++        lr_scheduler.load_state_dict(ckpt['lr_scheduler'])
++        init_epoch = ckpt['epoch'] + 1
++        ap50_best = ckpt.get('ap50_best', -1.0)
++        print(f'Resumed at epoch {init_epoch}, best mAP50 so far: {ap50_best}', flush=args.flush)
++    for epoch in range(init_epoch, args.epoch):
+         # Set the epoch for the sampler
+-        if args.distributed and hasattr(train_loader.sampler, 'set_epoch'):
+-            train_loader.sampler.set_epoch(epoch)
++        if args.distributed:
++            train_loader.batch_sampler.sampler.set_epoch(epoch)
+         # Train for one epoch
+         loss_train = train_one_epoch_standard(
+             model=model,
+@@ -132,7 +240,8 @@ def single_domain_training(model, device):
+             epoch=epoch,
+             clip_max_norm=args.clip_max_norm,
+             print_freq=args.print_freq,
+-            flush=args.flush
++            flush=args.flush,
++            warmup_iters=args.warmup_iters
+         )
+         # write_loss(epoch, 'single_domain', loss_train)
+         lr_scheduler.step()
+@@ -152,6 +261,15 @@ def single_domain_training(model, device):
+             save_ckpt(model, output_dir/'model_best.pth', args.distributed)
+         if epoch == args.epoch - 1:
+             save_ckpt(model, output_dir/'model_last.pth', args.distributed)
++        # Periodic checkpoint for resume
++        model_to_save = model.module if args.distributed else model
++        torch.save({
++            'model': model_to_save.state_dict(),
++            'optimizer': optimizer.state_dict(),
++            'lr_scheduler': lr_scheduler.state_dict(),
++            'epoch': epoch,
++            'ap50_best': ap50_best,
++        }, str(ckpt_path))
+         # Write the evaluation results to tensorboard
+         # write_ap50(epoch, 'single_domain', map50, ap50_per_class, idx_to_class)
+     # Record the end time
+@@ -161,6 +279,38 @@ def single_domain_training(model, device):
+           ' . Best mAP50: ' + str(ap50_best), flush=args.flush)
+ 
+ 
++def build_count_term(target_loader):
++    """TRACE's count term (models/count_port.py) for any teaching mode; None when --count_loss_weight is 0.
++    The window table is built from the target json's track ids (the annotation TRACE's count loss consumes)
++    and written next to the checkpoints as count_table.json."""
++    if args.count_loss_weight <= 0:
++        return None
++    from models.count_port import build_window_count_table, WindowCountLoss
++    if args.count_table:
++        with open(args.count_table) as f:
++            table = {int(k): int(v) for k, v in json.load(f).items()}
++        stats = {'source': args.count_table, 'n_images': len(table),
++                 'count_mean': sum(table.values()) / max(1, len(table))}
++    else:
++        table, stats = build_window_count_table(target_loader.dataset.anno_file, args.count_window,
++                                                args.count_window_offset)
++    stats.update(weight=args.count_loss_weight, warmup_epochs=args.count_warmup_epochs,
++                 warmup_start=args.count_warmup_start, gate=args.count_gate,
++                 topk_floor=args.count_topk_floor, topk_cap=args.count_topk_cap)
++    n_train = len(target_loader.dataset)
++    covered = sum(1 for iid in target_loader.dataset.ids if int(iid) in table)
++    stats['n_train_images_with_count'] = covered
++    if covered == 0:
++        raise ValueError('count table covers none of the training images')
++    print(f'[count] TRACE count term ON: weight {args.count_loss_weight} (ramp from {args.count_warmup_start} over '
++          f'{args.count_warmup_epochs} epochs), {stats.get("n_windows", "?")} windows of {args.count_window} frames, '
++          f'mean count {stats["count_mean"]:.2f} (min {stats.get("count_min", "?")}, max {stats.get("count_max", "?")}), '
++          f'{covered}/{n_train} train images covered', flush=args.flush)
++    with open(output_dir / 'count_table.json', 'w') as f:
++        json.dump({'stats': stats, 'table': {str(k): v for k, v in table.items()}}, f)
++    return WindowCountLoss(table, args.count_gate, args.count_topk_floor, args.count_topk_cap)
++
++
+ # Teaching
+ def teaching(model_stu, device):
+     start_time = time.time()
+@@ -168,10 +318,22 @@ def teaching(model_stu, device):
+     target_loader = build_dataloader_teaching(args, args.target_dataset, 'target', 'train')
+     val_loader = build_dataloader(args, args.target_dataset, 'target', 'val', val_trans)
+     idx_to_class = val_loader.dataset.coco.cats
++    count_term = build_count_term(target_loader)
++    from models.count_port import count_weight_at_epoch
+     # Build teacher model
+     model_tch = build_teacher(args, model_stu, device)
+ 
+     optimizer = build_optimizer(args, model_stu)
++    # TITAN: adversarial head; its param group must be added before the
++    # scheduler is created so StepLR tracks its base lr.
++    adv_head = None
++    if args.mode == "teaching_titan":
++        adv_head = DomainAdversarialHead(hidden_dim=args.hidden_dim,
++                                         lambda_enc=args.lambda_enc,
++                                         lambda_dec=args.lambda_dec,
++                                         lambda_enc_q=args.lambda_enc_q,
++                                         lambda_dec_q=args.lambda_dec_q).to(device)
++        optimizer.add_param_group({'params': adv_head.parameters(), 'lr': args.lr})
+     lr_scheduler = torch.optim.lr_scheduler.StepLR(optimizer, args.epoch_lr_drop)
+ 
+     init_epoch = 0
+@@ -183,6 +345,8 @@ def teaching(model_stu, device):
+     if args.distributed:
+         model_stu = DistributedDataParallel(model_stu, device_ids=[args.gpu], find_unused_parameters=False)
+         model_tch = DistributedDataParallel(model_tch, device_ids=[args.gpu])
++        if adv_head is not None:
++            adv_head = DistributedDataParallel(adv_head, device_ids=[args.gpu])
+     # Build criterion, optimizer and lr_scheduler
+     criterion = build_criterion(args, device)
+     criterion_pseudo = build_criterion(args, device)
+@@ -198,6 +362,26 @@ def teaching(model_stu, device):
+ 
+     or_model_stu = copy.deepcopy(model_tch)
+ 
++    # TITAN: variance-based partition of the target set, computed with the
++    # teacher (== source-pretrained model before the first epoch).
++    domain_map = None
++    if args.mode == "teaching_titan":
++        partition_loader = build_partition_loader(args, target_loader.dataset)
++        if args.titan_partition_load and os.path.isfile(args.titan_partition_load):
++            with open(args.titan_partition_load) as f:
++                domain_map = {int(k): int(v) for k, v in json.load(f)['domain'].items()}
++            n_easy = sum(1 for d in domain_map.values() if d == 0)
++            print(f'TITAN partition loaded from {args.titan_partition_load}: '
++                  f'{n_easy} source-similar / {len(domain_map) - n_easy} source-dissimilar')
++        else:
++            domain_map = partition_target_domain(
++                model_tch, partition_loader, device,
++                sigma=args.titan_sigma, num_passes=args.titan_mc_samples,
++                mode=args.titan_variance, dropout_p=args.titan_dropout_p,
++                score_thresh=args.titan_score_thresh,
++                save_path=os.path.join(str(output_dir), 'titan_partition_init.json')
++                if is_main_process() else None)
++
+     fig_dir = os.path.join('figs', str(datetime.datetime.now()))
+     if is_main_process():
+         
+@@ -206,9 +390,10 @@ def teaching(model_stu, device):
+     
+     for epoch in range(init_epoch, args.epoch):
+         # Set the epoch for the sampler
+-        if args.distributed and hasattr(target_loader.sampler, 'set_epoch'):
+-            # target_loader.sampler.set_epoch(epoch)
++        if args.distributed:
+             target_loader.batch_sampler.sampler.set_epoch(epoch)
++        count_w = count_weight_at_epoch(epoch, args.count_loss_weight, args.count_warmup_epochs,
++                                        args.count_warmup_start) if count_term is not None else 0.0
+         if args.mode == "teaching_mask":
+             loss_train, loss_target_dict = train_one_epoch_teaching_mask(
+                 student_model=model_stu,
+@@ -231,6 +416,38 @@ def teaching(model_stu, device):
+                 fix_update_iter=args.fix_update_iter,
+                 alpha_aema=args.alpha_aema,
+                 data_loader_val=val_loader,
++                count_loss=count_term,
++                count_weight=count_w,
++            )
++        elif args.mode == "teaching_titan":
++            if (args.titan_repartition_every > 0 and epoch > init_epoch
++                    and (epoch - init_epoch) % args.titan_repartition_every == 0):
++                domain_map = partition_target_domain(
++                    model_tch, partition_loader, device,
++                    sigma=args.titan_sigma, num_passes=args.titan_mc_samples,
++                    mode=args.titan_variance, dropout_p=args.titan_dropout_p,
++                    score_thresh=args.titan_score_thresh,
++                    save_path=os.path.join(str(output_dir), f'titan_partition_epoch{epoch}.json')
++                    if is_main_process() else None)
++            loss_train, loss_target_dict = train_one_epoch_teaching_titan(
++                student_model=model_stu,
++                teacher_model=model_tch,
++                criterion_pseudo=criterion_pseudo,
++                adv_head=adv_head,
++                domain_map=domain_map,
++                target_loader=target_loader,
++                optimizer=optimizer,
++                thresholds=thresholds,
++                alpha_ema=args.alpha_ema,
++                device=device,
++                epoch=epoch,
++                total_epochs=args.epoch,
++                clip_max_norm=args.clip_max_norm,
++                print_freq=args.print_freq,
++                flush=args.flush,
++                fix_update_iter=args.fix_update_iter,
++                count_loss=count_term,
++                count_weight=count_w,
+             )
+         elif args.mode == "teaching_standard":
+             loss_train, loss_target_dict = train_one_epoch_teaching_standard(
+@@ -253,6 +470,10 @@ def teaching(model_stu, device):
+ 
+         # Write the losses to tensorboard
+         # write_loss(epoch, 'teaching_target', loss_train, loss_target_dict)
++        if count_term is not None:
++            print(f'[count] epoch {epoch} weight {count_w:.3f} '
++                  + ' '.join(f'{k}={float(v):.4f}' for k, v in loss_target_dict.items()
++                             if k in ('loss_count', 'soft_count', 'count_target', 'count_topk')), flush=args.flush)
+         lr_scheduler.step()
+ 
+         # Evaluate teacher and student model
+@@ -289,6 +510,195 @@ def teaching(model_stu, device):
+     print('Teaching finished. Time cost: ' + total_time_str + ' . Best mAP50: ' + str(ap50_best), flush=args.flush)
+ 
+ 
++# Same-backbone SFDA ports (CGSA / WSCo / MIC / Adaptive Teacher)
++def teaching_port(model_stu, device):
++    """One shared Def-DETR, one source checkpoint, one data pipeline, one criterion,
++    one optimiser recipe; only the adaptation mechanism (args.mode) differs.
++    Reported checkpoint = FIXED final epoch (model_last_*); model_best.pth is
++    target-selected and kept for reference only."""
++    from engine_ports import (train_one_epoch_teaching_cgsa, train_one_epoch_teaching_wsco,
++                              train_one_epoch_teaching_mic, train_one_epoch_teaching_at,
++                              generate_fixed_pseudo_labels, _Cycle)
++    from models.sfda_ports import (CGSCContrast, WSCoHead, MemoryBank, WSCoPrototypeState,
++                                   SlotConditionedDETR, cgsa_threshold, cgsa_ramped_decay, ema_update_)
++    from datasets.masking import Masking
++    assert not args.distributed, "run the port modes with plain `python main.py` on one GPU"
++    start_time = time.time()
++    mode = args.mode
++    model_tch = build_teacher(args, model_stu, device)
++    val_loader = build_dataloader(args, args.target_dataset, 'target', 'val', val_trans)
++    idx_to_class = val_loader.dataset.coco.cats
++
++    pseudo_gt = None
++    if mode == 'teaching_mic' or (mode == 'teaching_at' and not args.at_source_ann):
++        pl_loader = build_dataloader(args, args.target_dataset, 'target', 'train', val_trans)
++        pseudo_gt, n_boxes = generate_fixed_pseudo_labels(model_tch, pl_loader, args.fixed_pl_threshold,
++                                                          device, args.num_classes)
++        n_pos = sum(1 for v in pseudo_gt.values() if v[0].shape[0] > 0)
++        print(f'[{mode}] fixed stage-1 pseudo labels @ {args.fixed_pl_threshold}: {n_boxes} boxes, '
++              f'{n_pos}/{len(pseudo_gt)} images with >= 1 box', flush=args.flush)
++        with open(output_dir / 'fixed_pseudo_labels.json', 'w') as f:
++            json.dump({'threshold': args.fixed_pl_threshold, 'n_images': len(pseudo_gt),
++                       'n_images_with_boxes': n_pos, 'n_boxes': n_boxes}, f)
++    target_loader = build_dataloader_teaching(args, args.target_dataset, 'target', 'train', pseudo_gt=pseudo_gt)
++    count_term = build_count_term(target_loader)
++    from models.count_port import count_weight_at_epoch
++    source_cycle = None
++    if mode == 'teaching_at' and args.at_source_ann:
++        args.source_ann, args.source_img = args.at_source_ann, args.at_source_img
++        source_loader = build_dataloader_teaching(args, args.source_dataset, 'source', 'train')
++        source_cycle = _Cycle(source_loader, device)
++        print(f'[teaching_at] labelled source stream: {len(source_loader.dataset)} images', flush=args.flush)
++    optimizer = build_optimizer(args, model_stu)
++    criterion = build_criterion(args, device)
++    criterion_cls = build_criterion(args, device, only_class_loss=True)
++
++    eval_model_stu, eval_model_tch = model_stu, model_tch
++    extras, wsco_cfg, ema_updates, at_iters_done = {}, None, 0, 0
++    if mode == 'teaching_cgsa':
++        from models.hsa_model import build_hsa
++        assert args.hsa_slots > 0 and args.hsa_ckpt and args.dino_weights
++        dinosaur, vis_encoder, _ = build_hsa(args.hsa_ckpt, args.dino_weights, device)
++        cgsc = CGSCContrast(args.num_classes, args.hidden_dim).to(device)
++        optimizer.add_param_group({'params': [p for p in dinosaur.parameters() if p.requires_grad],
++                                   'lr': args.hsa_lr})
++        optimizer.add_param_group({'params': list(cgsc.parameters()), 'lr': args.lr})
++        extras.update(dinosaur=dinosaur, vis_encoder=vis_encoder, cgsc=cgsc)
++        eval_model_stu = SlotConditionedDETR(model_stu, dinosaur, vis_encoder)
++        eval_model_tch = SlotConditionedDETR(model_tch, dinosaur, vis_encoder)
++    elif mode == 'teaching_wsco':
++        head = WSCoHead(args.hidden_dim, args.num_classes).to(device)
++        bank = MemoryBank(args.num_classes, args.wsco_memory_len)
++        pstate = WSCoPrototypeState(args.num_classes, 512, device)
++        optimizer.add_param_group({'params': [p for p in head.parameters() if p.requires_grad], 'lr': args.lr})
++        extras.update(head=head, bank=bank, pstate=pstate)
++        wsco_cfg = dict(num_classes=args.num_classes, pl_threshold=args.wsco_pl_threshold, topk=args.wsco_topk,
++                        cmaweight=args.wsco_cmaweight, emaweight=args.wsco_emaweight,
++                        cluster_step=args.wsco_cluster_step, temp=args.wsco_temp,
++                        st_weight=args.wsco_st_weight, unsup_weight=args.wsco_unsup_weight,
++                        grad_weight=args.wsco_grad_weight, use_estimate=not args.wsco_no_estimate,
++                        memory_read=args.wsco_memory_read)
++    elif mode == 'teaching_mic':
++        extras['masking'] = Masking(block_size=args.mic_block_size, masked_ratio=args.mic_mask_ratio)
++    elif mode == 'teaching_at':
++        disc = None
++        if args.at_dis_weight > 0:
++            from models.domain_adv import MLPDiscriminator
++            disc = MLPDiscriminator(args.hidden_dim).to(device)
++            optimizer.add_param_group({'params': list(disc.parameters()), 'lr': args.lr})
++        extras['disc'] = disc
++    else:
++        raise ValueError(mode)
++    lr_scheduler = torch.optim.lr_scheduler.StepLR(optimizer, args.epoch_lr_drop)
++
++    # the model each method reports, per its upstream convention; both are saved
++    canonical = {'teaching_cgsa': 'student', 'teaching_wsco': 'teacher',
++                 'teaching_mic': 'student', 'teaching_at': 'teacher'}[mode]
++    ap50_best = -1.0
++    log_path = output_dir / 'log.jsonl'
++
++    def _save(tag):
++        save_ckpt(model_tch, output_dir / f'model_{tag}_tch.pth', False)
++        save_ckpt(model_stu, output_dir / f'model_{tag}_stu.pth', False)
++        if mode == 'teaching_cgsa':
++            torch.save(extras['dinosaur'].state_dict(), output_dir / f'dinosaur_{tag}.pth')
++
++    start_epoch = 0
++    if args.port_resume_epoch > 0:
++        n = args.port_resume_epoch
++        for m, tag in ((model_stu, 'stu'), (model_tch, 'tch')):
++            resume_and_load(m, str(output_dir / f'model_epoch{n:03d}_{tag}.pth'), device)
++        if log_path.exists():
++            kept = open(log_path).read().splitlines()[:n]
++            with open(log_path, 'w') as f:
++                f.write(''.join(l + '\n' for l in kept))
++        start_epoch = n
++        print(f'[{mode}] RESUMED from model_epoch{n:03d}_{{stu,tch}}.pth: epochs {n}..{args.epoch - 1} remain '
++              f'(fresh optimizer state)', flush=args.flush)
++    for epoch in range(start_epoch, args.epoch):
++        count_w = count_weight_at_epoch(epoch, args.count_loss_weight, args.count_warmup_epochs,
++                                        args.count_warmup_start) if count_term is not None else 0.0
++        if mode == 'teaching_cgsa':
++            thr = cgsa_threshold(epoch, args.epoch, args.cgsa_burn_epochs, args.cgsa_t_max, args.cgsa_t_min,
++                                 args.cgsa_threshold_method, args.threshold)
++            loss_train, loss_dict = train_one_epoch_teaching_cgsa(
++                model_stu, model_tch, criterion, extras['cgsc'], extras['dinosaur'], extras['vis_encoder'],
++                target_loader, optimizer, device, epoch, thr, args.cgsa_nms_iou, args.cgsa_ema_decay,
++                args.cgsa_ema_per_iter, args.cgsa_recon_weight, args.cgsa_contrast_weight,
++                clip_max_norm=args.clip_max_norm, print_freq=args.print_freq, flush=args.flush,
++                count_loss=count_term, count_weight=count_w)
++            if not args.cgsa_ema_per_iter:
++                ema_updates += 1
++                d = cgsa_ramped_decay(args.cgsa_ema_decay, ema_updates)
++                ema_update_(model_tch, model_stu, d)
++                print(f'CGSA teacher EMA (per-epoch, ramped as upstream): update {ema_updates} decay {d:.5f}',
++                      flush=args.flush)
++            loss_dict['pseudo_threshold'] = thr
++        elif mode == 'teaching_wsco':
++            loss_train, loss_dict = train_one_epoch_teaching_wsco(
++                model_stu, model_tch, criterion, extras['head'], extras['bank'], extras['pstate'],
++                target_loader, optimizer, device, epoch, wsco_cfg,
++                clip_max_norm=args.clip_max_norm, print_freq=args.print_freq, flush=args.flush,
++                count_loss=count_term, count_weight=count_w)
++            ema_update_(model_tch, model_stu, args.wsco_keep_rate)
++        elif mode == 'teaching_mic':
++            loss_train, loss_dict = train_one_epoch_teaching_mic(
++                model_stu, model_tch, criterion, extras['masking'], target_loader, optimizer, device, epoch,
++                args.threshold, args.num_classes, args.alpha_ema, args.mic_lambda, args.mic_sup_weight,
++                clip_max_norm=args.clip_max_norm, print_freq=args.print_freq, flush=args.flush,
++                count_loss=count_term, count_weight=count_w)
++        else:
++            loss_train, loss_dict, at_iters_done = train_one_epoch_teaching_at(
++                model_stu, model_tch, criterion, criterion_cls, target_loader, source_cycle, optimizer, device,
++                epoch, args.threshold, args.num_classes, args.alpha_ema, args.at_sup_weight,
++                args.at_unsup_weight, args.at_dis_weight, extras['disc'], args.at_burn_up_iters, at_iters_done,
++                clip_max_norm=args.clip_max_norm, print_freq=args.print_freq, flush=args.flush,
++                count_loss=count_term, count_weight=count_w)
++        lr_scheduler.step()
++
++        record = {'epoch': epoch, 'loss': float(loss_train), **{k: float(v) for k, v in loss_dict.items()}}
++        if count_term is not None:
++            record['count_weight'] = count_w
++            print(f'[count] epoch {epoch} weight {count_w:.3f} '
++                  + ' '.join(f'{k}={record[k]:.4f}' for k in ('loss_count', 'soft_count', 'count_target', 'count_topk')
++                             if k in record), flush=args.flush)
++        last = epoch == args.epoch - 1
++        if ((epoch + 1) % args.eval_every == 0) or last:
++            which = ['teacher', 'student'] if (args.eval_both or last) else [canonical]
++            for w in which:
++                m = eval_model_tch if w == 'teacher' else eval_model_stu
++                ap50, _ = evaluate(model=m, criterion=criterion, data_loader_val=val_loader, device=device,
++                                   print_freq=args.print_freq, flush=args.flush)
++                map50 = float(np.asarray([ap for ap in ap50 if ap > -0.001]).mean())
++                record[f'map50_{w}'] = map50
++                try:
++                    write_ap50(epoch, f'port_{w}', map50, ap50, idx_to_class)
++                except NameError:
++                    pass
++                if w == canonical and map50 > ap50_best:
++                    ap50_best = map50
++                    save_ckpt(model_tch if w == 'teacher' else model_stu, output_dir / 'model_best.pth', False)
++                    if mode == 'teaching_cgsa':
++                        torch.save(extras['dinosaur'].state_dict(), output_dir / 'dinosaur_best.pth')
++            print(f'[{mode}] epoch {epoch} '
++                  + ' '.join(f'{k}={v:.4f}' for k, v in record.items() if k.startswith('map50'))
++                  + f' (best {canonical} {ap50_best:.4f}; the REPORTED model is the fixed final epoch)',
++                  flush=args.flush)
++        with open(log_path, 'a') as f:
++            f.write(json.dumps(record) + '\n')
++        if args.save_every > 0 and (epoch + 1) % args.save_every == 0 and not last:
++            _save(f'epoch{epoch + 1:03d}')
++    _save('last')
++    meta = {'mode': mode, 'canonical': canonical, 'epochs': args.epoch, 'hsa_slots': args.hsa_slots,
++            'args': {k: (v if isinstance(v, (int, float, str, bool, type(None))) else str(v))
++                     for k, v in vars(args).items()}}
++    with open(output_dir / 'port_meta.json', 'w') as f:
++        json.dump(meta, f, indent=1)
++    total_time_str = str(datetime.timedelta(seconds=int(time.time() - start_time)))
++    print(f'[{mode}] finished. Time cost: {total_time_str}. Best {canonical} mAP50 (reference only): {ap50_best}',
++          flush=args.flush)
++
++
+ # Evaluate only
+ def eval_only(model, device):
+     if args.distributed:
+@@ -335,8 +745,10 @@ def main():
+     print('-------------------------------------', flush=args.flush)
+     if args.mode == "single_domain":
+         single_domain_training(model, device)
+-    elif args.mode == "teaching_standard" or args.mode == "teaching_mask":
++    elif args.mode in ("teaching_standard", "teaching_mask", "teaching_titan"):
+         teaching(model, device)
++    elif args.mode in ("teaching_cgsa", "teaching_wsco", "teaching_mic", "teaching_at"):
++        teaching_port(model, device)
+     elif args.mode == "eval":
+         eval_only(model, device)
+     else:
+@@ -348,6 +760,8 @@ if __name__ == '__main__':
+     parser_main = argparse.ArgumentParser('Deformable DETR Detector', add_help=False)
+     get_args_parser(parser_main)
+     args = parser_main.parse_args()
++    if args.mode == 'teaching_cgsa' and args.hsa_slots == 0:
++        args.hsa_slots = 25  # CGSA: 5 x 5 second-level slots
+     # Set output directory
+     output_dir = Path(args.output_dir)
+     logs_dir = output_dir/'data_logs'
+diff --git a/models/deformable_detr.py b/models/deformable_detr.py
+index 661141c..637b27e 100644
+--- a/models/deformable_detr.py
++++ b/models/deformable_detr.py
+@@ -1,140 +1,162 @@
+-import math
+-import copy
+-
+-import torch
+-from torch.nn.functional import relu, interpolate
+-from torch import nn
+-
+-
+-class MLP(nn.Module):
+-
+-    def __init__(self, input_dim, hidden_dim, output_dim, num_layers):
+-        super().__init__()
+-        self.num_layers = num_layers
+-        h = [hidden_dim] * (num_layers - 1)
+-        self.layers = nn.ModuleList(
+-            nn.Linear(n, k) for n, k in zip([input_dim] + h, h + [output_dim])
+-        )
+-
+-    def forward(self, x):
+-        for i, layer in enumerate(self.layers):
+-            x = relu(layer(x)) if i < self.num_layers - 1 else layer(x)
+-        return x
+-
+-
+-class DeformableDETR(nn.Module):
+-
+-    def __init__(self,
+-                 backbone,
+-                 position_encoding,
+-                 transformer,
+-                 num_classes=9,
+-                 num_queries=300,
+-                 num_feature_levels=4):
+-        super().__init__()
+-        # Network hyperparameters
+-        self.hidden_dim = transformer.hidden_dim
+-        self.num_feature_levels = num_feature_levels
+-        self.num_queries = num_queries
+-        self.num_classes = num_classes
+-        # Backbone: multiscale outputs backbone network
+-        self.backbone = backbone
+-        # Build input projections
+-        self.input_proj = self._build_input_projections()
+-        # Position encoding
+-        self.position_encoding = position_encoding
+-        # Deformable transformer
+-        self.query_embed = nn.Embedding(num_queries, self.hidden_dim * 2)
+-        self.transformer = transformer
+-        # Prediction of class and box
+-        self.class_embed = nn.Linear(self.hidden_dim, self.num_classes)
+-        self.bbox_embed = MLP(self.hidden_dim, self.hidden_dim, 4, 3)
+-        # Initialize parameters
+-        self._init_params()
+-        self.class_embed = nn.ModuleList([self.class_embed for _ in range(transformer.decoder.num_layers)])
+-        self.bbox_embed = nn.ModuleList([self.bbox_embed for _ in range(transformer.decoder.num_layers)])
+-
+-    def _build_input_projections(self):
+-        input_proj_list = []
+-        if self.num_feature_levels > 1:
+-            for i in range(self.backbone.num_outputs):
+-                input_proj_list.append(nn.Sequential(
+-                    nn.Conv2d(self.backbone.num_channels[i], self.hidden_dim, kernel_size=1),
+-                    nn.GroupNorm(32, self.hidden_dim),
+-                ))
+-            in_channels = self.backbone.num_channels[-1]
+-            for _ in range(self.num_feature_levels - self.backbone.num_outputs):
+-                input_proj_list.append(nn.Sequential(
+-                    nn.Conv2d(in_channels, self.hidden_dim, kernel_size=3, stride=2, padding=1),
+-                    nn.GroupNorm(32, self.hidden_dim),
+-                ))
+-                in_channels = self.hidden_dim
+-        else:
+-            input_proj_list.append(nn.Sequential(
+-                nn.Conv2d(self.backbone.num_channels[0], self.hidden_dim, kernel_size=1),
+-                nn.GroupNorm(32, self.hidden_dim),
+-            ))
+-        return nn.ModuleList(input_proj_list)
+-
+-    def _init_params(self):
+-        prior_prob = 0.01
+-        bias_value = -math.log((1 - prior_prob) / prior_prob)
+-        self.class_embed.bias.data = torch.ones(self.num_classes) * bias_value
+-        nn.init.constant_(self.bbox_embed.layers[-1].weight.data, 0)
+-        nn.init.constant_(self.bbox_embed.layers[-1].bias.data, 0)
+-        for proj in self.input_proj:
+-            nn.init.xavier_uniform_(proj[0].weight, gain=1)
+-            nn.init.constant_(proj[0].bias, 0)
+-        nn.init.constant_(self.bbox_embed.layers[-1].bias.data[2:], -2.0)
+-
+-    @staticmethod
+-    def inverse_sigmoid(x, eps=1e-5):
+-        x = x.clamp(min=0, max=1)
+-        x1 = x.clamp(min=eps)
+-        x2 = (1 - x).clamp(min=eps)
+-        return torch.log(x1 / x2)
+-
+-    def forward(self, images, masks):
+-        # Backbone forward
+-        features = self.backbone(images)
+-        # Prepare input features for transformer
+-        src_list, mask_list = [], []
+-        for i, feature in enumerate(features):
+-            src = self.input_proj[i](feature)
+-            mask = interpolate(masks[None].float(), size=feature.shape[-2:]).to(torch.bool)[0]
+-            src_list.append(src)
+-            mask_list.append(mask)
+-        if self.num_feature_levels > len(features):
+-            for i in range(len(features), self.num_feature_levels):
+-                src = self.input_proj[i](features[-1]) if i == len(features) else self.input_proj[i](src_list[-1])
+-                mask = interpolate(masks[None].float(), size=src.shape[-2:]).to(torch.bool)[0]
+-                src_list.append(src)
+-                mask_list.append(mask)
+-        pos_list = [self.position_encoding(src, mask) for src, mask in zip(src_list, mask_list)]
+-        query_embeds = self.query_embed.weight
+-        # Transformer forward
+-        hs, init_reference, inter_references, _, _, inter_memory, inter_object_query = self.transformer(
+-            src_list,
+-            mask_list,
+-            pos_list,
+-            query_embeds
+-        )
+-        # Prepare outputs
+-        outputs_classes, outputs_coords = [], []
+-        for lvl in range(hs.shape[0]):
+-            outputs_class = self.class_embed[lvl](hs[lvl])
+-            reference = init_reference if lvl == 0 else inter_references[lvl - 1]
+-            reference = self.inverse_sigmoid(reference)
+-            tmp = self.bbox_embed[lvl](hs[lvl])
+-            tmp[..., :2] += reference
+-            outputs_coord = tmp.sigmoid()
+-            outputs_classes.append(outputs_class)
+-            outputs_coords.append(outputs_coord)
+-        outputs_class = torch.stack(outputs_classes)
+-        outputs_coord = torch.stack(outputs_coords)
+-        out = {
+-            'logit_all': outputs_class,
+-            'boxes_all': outputs_coord,
+-            'features': features[-1].detach()
+-        }
+-        return out
++import math
++import copy
++
++import torch
++from torch.nn.functional import relu, interpolate
++from torch import nn
++
++class MLP(nn.Module):
++
++    def __init__(self, input_dim, hidden_dim, output_dim, num_layers):
++        super().__init__()
++        self.num_layers = num_layers
++        h = [hidden_dim] * (num_layers - 1)
++        self.layers = nn.ModuleList(
++            nn.Linear(n, k) for n, k in zip([input_dim] + h, h + [output_dim])
++        )
++
++    def forward(self, x):
++        for i, layer in enumerate(self.layers):
++            x = relu(layer(x)) if i < self.num_layers - 1 else layer(x)
++        return x
++
++
++class DeformableDETR(nn.Module):
++
++    def __init__(self,
++                 backbone,
++                 position_encoding,
++                 transformer,
++                 num_classes=9,
++                 num_queries=300,
++                 num_feature_levels=4,
++                 hsa_slots=0):
++        super().__init__()
++        # Network hyperparameters
++        self.hidden_dim = transformer.hidden_dim
++        self.num_feature_levels = num_feature_levels
++        self.num_queries = num_queries
++        self.num_classes = num_classes
++        # Backbone: multiscale outputs backbone network
++        self.backbone = backbone
++        # Build input projections
++        self.input_proj = self._build_input_projections()
++        # Position encoding
++        self.position_encoding = position_encoding
++        # Deformable transformer
++        self.query_embed = nn.Embedding(num_queries, self.hidden_dim * 2)
++        self.transformer = transformer
++        # Prediction of class and box
++        self.class_embed = nn.Linear(self.hidden_dim, self.num_classes)
++        self.bbox_embed = MLP(self.hidden_dim, self.hidden_dim, 4, 3)
++        # Initialize parameters
++        self._init_params()
++        self.class_embed = nn.ModuleList([self.class_embed for _ in range(transformer.decoder.num_layers)])
++        self.bbox_embed = nn.ModuleList([self.bbox_embed for _ in range(transformer.decoder.num_layers)])
++        # CGSA port: HSA slot fusion into the decoder content queries. `hsa_slots`
++        # second-level slots (25 in CGSA) each condition a contiguous segment of
++        # num_queries // hsa_slots queries (12 of 300), see models/sfda_ports.py.
++        self.hsa_slots = hsa_slots
++        if hsa_slots > 0:
++            assert num_queries % hsa_slots == 0, (num_queries, hsa_slots)
++            from models.sfda_ports import SlotMapperMLP_tgt  # installed from third_party/ddt_extra
++            self.slot_mapper = SlotMapperMLP_tgt(self.hidden_dim, num_queries // hsa_slots, self.hidden_dim)
++
++    def _build_input_projections(self):
++        input_proj_list = []
++        if self.num_feature_levels > 1:
++            for i in range(self.backbone.num_outputs):
++                input_proj_list.append(nn.Sequential(
++                    nn.Conv2d(self.backbone.num_channels[i], self.hidden_dim, kernel_size=1),
++                    nn.GroupNorm(32, self.hidden_dim),
++                ))
++            in_channels = self.backbone.num_channels[-1]
++            for _ in range(self.num_feature_levels - self.backbone.num_outputs):
++                input_proj_list.append(nn.Sequential(
++                    nn.Conv2d(in_channels, self.hidden_dim, kernel_size=3, stride=2, padding=1),
++                    nn.GroupNorm(32, self.hidden_dim),
++                ))
++                in_channels = self.hidden_dim
++        else:
++            input_proj_list.append(nn.Sequential(
++                nn.Conv2d(self.backbone.num_channels[0], self.hidden_dim, kernel_size=1),
++                nn.GroupNorm(32, self.hidden_dim),
++            ))
++        return nn.ModuleList(input_proj_list)
++
++    def _init_params(self):
++        prior_prob = 0.01
++        bias_value = -math.log((1 - prior_prob) / prior_prob)
++        self.class_embed.bias.data = torch.ones(self.num_classes) * bias_value
++        nn.init.constant_(self.bbox_embed.layers[-1].weight.data, 0)
++        nn.init.constant_(self.bbox_embed.layers[-1].bias.data, 0)
++        for proj in self.input_proj:
++            nn.init.xavier_uniform_(proj[0].weight, gain=1)
++            nn.init.constant_(proj[0].bias, 0)
++        nn.init.constant_(self.bbox_embed.layers[-1].bias.data[2:], -2.0)
++
++    @staticmethod
++    def inverse_sigmoid(x, eps=1e-5):
++        x = x.clamp(min=0, max=1)
++        x1 = x.clamp(min=eps)
++        x2 = (1 - x).clamp(min=eps)
++        return torch.log(x1 / x2)
++
++    def forward(self, images, masks, slots=None):
++        # Backbone forward
++        features = self.backbone(images)
++        # Prepare input features for transformer
++        src_list, mask_list = [], []
++        for i, feature in enumerate(features):
++            src = self.input_proj[i](feature)
++            mask = interpolate(masks[None].float(), size=feature.shape[-2:]).to(torch.bool)[0]
++            src_list.append(src)
++            mask_list.append(mask)
++        if self.num_feature_levels > len(features):
++            for i in range(len(features), self.num_feature_levels):
++                src = self.input_proj[i](features[-1]) if i == len(features) else self.input_proj[i](src_list[-1])
++                mask = interpolate(masks[None].float(), size=src.shape[-2:]).to(torch.bool)[0]
++                src_list.append(src)
++                mask_list.append(mask)
++        pos_list = [self.position_encoding(src, mask) for src, mask in zip(src_list, mask_list)]
++        query_embeds = self.query_embed.weight
++        # Transformer forward
++        if slots is not None:
++            assert self.hsa_slots > 0, "model built without hsa_slots but slots were passed"
++        hs, init_reference, inter_references, _, _, inter_memory, inter_object_query = self.transformer(
++            src_list,
++            mask_list,
++            pos_list,
++            query_embeds,
++            slots=slots,
++            slot_mapper=getattr(self, 'slot_mapper', None),
++        )
++        # Prepare outputs
++        outputs_classes, outputs_coords = [], []
++        for lvl in range(hs.shape[0]):
++            outputs_class = self.class_embed[lvl](hs[lvl])
++            reference = init_reference if lvl == 0 else inter_references[lvl - 1]
++            reference = self.inverse_sigmoid(reference)
++            tmp = self.bbox_embed[lvl](hs[lvl])
++            tmp[..., :2] += reference
++            outputs_coord = tmp.sigmoid()
++            outputs_classes.append(outputs_class)
++            outputs_coords.append(outputs_coord)
++        outputs_class = torch.stack(outputs_classes)
++        outputs_coord = torch.stack(outputs_coords)
++        out = {
++            'logit_all': outputs_class,
++            'boxes_all': outputs_coord,
++            'features': features[-1].detach(),
++            # TITAN: per-layer encoder tokens [bs, L, sum(H*W), C] and decoder
++            # object queries [bs, L, num_queries, C] (layers taken from hda;
++            # last layer only by default), plus the flattened token padding
++            # mask [bs, sum(H*W)] (True = padded) for token-wise alignment.
++            'inter_memory': inter_memory,
++            'inter_object_query': inter_object_query,
++            'token_mask': torch.cat([m.flatten(1) for m in mask_list], dim=1),
++            # last decoder layer's object-query hidden states [bs, num_queries, C]:
++            # the Def-DETR analogue of an RoI feature (WSCo) / `features_tgt` (CGSA)
++            'hs_last': hs[-1],
++        }
++        return out
+diff --git a/models/deformable_transformer.py b/models/deformable_transformer.py
+index 450b2cc..bec7287 100644
+--- a/models/deformable_transformer.py
++++ b/models/deformable_transformer.py
+@@ -1,376 +1,381 @@
+-import copy
+-import math
+-
+-import torch
+-from torch.nn.functional import relu, gelu, glu
+-from torch import nn
+-from torch.nn.init import xavier_uniform_, constant_, normal_
+-
+-from models.ops.modules import MSDeformAttn
+-
+-
+-def inverse_sigmoid(x, eps=1e-5):
+-    x = x.clamp(min=0, max=1)
+-    x1 = x.clamp(min=eps)
+-    x2 = (1 - x).clamp(min=eps)
+-    return torch.log(x1 / x2)
+-
+-
+-class DeformableTransformer(nn.Module):
+-
+-    def __init__(self,
+-                 hidden_dim=256,
+-                 num_heads=8,
+-                 num_encoder_layers=6,
+-                 num_decoder_layers=6,
+-                 feedforward_dim=1024,
+-                 dropout=0.0,
+-                 activation="relu",
+-                 return_intermediate_dec=True,
+-                 num_feature_levels=4,
+-                 dec_n_points=4,
+-                 enc_n_points=4,
+-                 two_stage=False,
+-                 two_stage_num_proposals=300):
+-        super().__init__()
+-        self.hidden_dim = hidden_dim
+-        self.feedforward_dim = feedforward_dim
+-        self.num_heads = num_heads
+-        self.dropout = dropout
+-        self.num_feature_levels = num_feature_levels
+-        self.two_stage = two_stage
+-        self.two_stage_num_proposals = two_stage_num_proposals
+-        self.hda = []
+-        encoder_layer = DeformableTransformerEncoderLayer(
+-            hidden_dim, feedforward_dim,
+-            dropout, activation,
+-            num_feature_levels, num_heads, enc_n_points)
+-        self.encoder = DeformableTransformerEncoder(encoder_layer, num_encoder_layers, self.hda)
+-        decoder_layer = DeformableTransformerDecoderLayer(
+-            hidden_dim, feedforward_dim,
+-            dropout, activation,
+-            num_feature_levels, num_heads, dec_n_points)
+-        self.decoder = DeformableTransformerDecoder(decoder_layer, num_decoder_layers,
+-                                                    return_intermediate_dec, self.hda)
+-        self.level_embed = nn.Parameter(torch.Tensor(num_feature_levels, hidden_dim))
+-        if two_stage:
+-            self.enc_output = nn.Linear(hidden_dim, hidden_dim)
+-            self.enc_output_norm = nn.LayerNorm(hidden_dim)
+-            self.pos_trans = nn.Linear(hidden_dim * 2, hidden_dim * 2)
+-            self.pos_trans_norm = nn.LayerNorm(hidden_dim * 2)
+-        else:
+-            self.reference_points = nn.Linear(hidden_dim, 2)
+-        self._reset_parameters()
+-
+-    def _reset_parameters(self):
+-        for p in self.parameters():
+-            if p.dim() > 1:
+-                nn.init.xavier_uniform_(p)
+-        for m in self.modules():
+-            if isinstance(m, MSDeformAttn):
+-                m.reset_parameters()
+-        if not self.two_stage:
+-            xavier_uniform_(self.reference_points.weight.data, gain=1.0)
+-            constant_(self.reference_points.bias.data, 0.)
+-        normal_(self.level_embed)
+-
+-    @staticmethod
+-    def get_proposal_pos_embed(proposals):
+-        num_pos_feats = 128
+-        temperature = 10000
+-        scale = 2 * math.pi
+-        dim_t = torch.arange(num_pos_feats, dtype=torch.float32, device=proposals.device)
+-        dim_t = temperature ** (2 * (dim_t // 2) / num_pos_feats)
+-        # N, L, 4
+-        proposals = proposals.sigmoid() * scale
+-        # N, L, 4, 128
+-        pos = proposals[:, :, :, None] / dim_t
+-        # N, L, 4, 64, 2
+-        pos = torch.stack((pos[:, :, :, 0::2].sin(), pos[:, :, :, 1::2].cos()), dim=4).flatten(2)
+-        return pos
+-
+-    def gen_encoder_output_proposals(self, memory, memory_padding_mask, spatial_shapes):
+-        n_, s_, c_ = memory.shape
+-        proposals = []
+-        _cur = 0
+-        for lvl, (H_, W_) in enumerate(spatial_shapes):
+-            mask_flatten_ = memory_padding_mask[:, _cur:(_cur + H_ * W_)].view(n_, H_, W_, 1)
+-            valid_h = torch.sum(~mask_flatten_[:, :, 0, 0], 1)
+-            valid_w = torch.sum(~mask_flatten_[:, 0, :, 0], 1)
+-            grid_y, grid_x = torch.meshgrid(torch.linspace(0, H_ - 1, H_, dtype=torch.float32, device=memory.device),
+-                                            torch.linspace(0, W_ - 1, W_, dtype=torch.float32, device=memory.device),
+-                                            indexing='ij')
+-            grid = torch.cat([grid_x.unsqueeze(-1), grid_y.unsqueeze(-1)], -1)
+-            scale = torch.cat([valid_w.unsqueeze(-1), valid_h.unsqueeze(-1)], 1).view(n_, 1, 1, 2)
+-            grid = torch.div((grid.unsqueeze(0).expand(n_, -1, -1, -1) + 0.5), scale)
+-            wh = torch.mul(torch.ones_like(grid) * 0.05, (2.0 ** lvl))
+-            proposal = torch.cat((grid, wh), -1).view(n_, -1, 4)
+-            proposals.append(proposal)
+-            _cur += (H_ * W_)
+-        output_proposals = torch.cat(proposals, 1)
+-        output_proposals_valid = torch.all(torch.bitwise_and(torch.gt(output_proposals, 0.01), output_proposals < 0.99),
+-                                           dim=-1, keepdim=True)
+-        output_proposals = torch.log(output_proposals / (1 - output_proposals))
+-        output_proposals = output_proposals.masked_fill(torch.unsqueeze(memory_padding_mask, -1), float('inf'))
+-        output_proposals = output_proposals.masked_fill(~output_proposals_valid, float('inf'))
+-
+-        output_memory = memory
+-        output_memory = output_memory.masked_fill(torch.unsqueeze(memory_padding_mask, -1), float(0))
+-        output_memory = output_memory.masked_fill(~output_proposals_valid, float(0))
+-        output_memory = self.enc_output_norm(self.enc_output(output_memory))
+-        return output_memory, output_proposals
+-
+-    @staticmethod
+-    def get_valid_ratio(mask):
+-        _, h, w = mask.shape
+-        valid_h = torch.sum(~mask[:, :, 0], 1)
+-        valid_w = torch.sum(~mask[:, 0, :], 1)
+-        valid_ratio_h = valid_h.float() / h
+-        valid_ratio_w = valid_w.float() / w
+-        valid_ratio = torch.stack([valid_ratio_w, valid_ratio_h], -1)
+-        return valid_ratio
+-
+-    def forward(self, srcs, masks, pos_embeds, query_embed=None):
+-        # prepare input for encoder
+-        src_flatten = []
+-        mask_flatten = []
+-        lvl_pos_embed_flatten = []
+-        spatial_shapes = []
+-        for lvl, (src, mask, pos_embed) in enumerate(zip(srcs, masks, pos_embeds)):
+-            bs, c, h, w = src.shape
+-            spatial_shape = (h, w)
+-            spatial_shapes.append(spatial_shape)
+-            src = src.flatten(2).transpose(1, 2)
+-            mask = mask.flatten(1)
+-            pos_embed = pos_embed.flatten(2).transpose(1, 2)
+-            lvl_pos_embed = pos_embed + self.level_embed[lvl].view(1, 1, -1)
+-            lvl_pos_embed_flatten.append(lvl_pos_embed)
+-            src_flatten.append(src)
+-            mask_flatten.append(mask)
+-        src_flatten = torch.cat(src_flatten, 1)
+-        mask_flatten = torch.cat(mask_flatten, 1)
+-        lvl_pos_embed_flatten = torch.cat(lvl_pos_embed_flatten, 1)
+-        spatial_shapes = torch.as_tensor(spatial_shapes, dtype=torch.long, device=src_flatten.device)
+-        level_start_index = torch.cat((spatial_shapes.new_zeros((1, )), spatial_shapes.prod(1).cumsum(0)[:-1]))
+-        valid_ratios = torch.stack([self.get_valid_ratio(m) for m in masks], 1)
+-        # encoder
+-        memory, inter_memory = self.encoder(src_flatten, spatial_shapes, level_start_index,
+-                                            valid_ratios, lvl_pos_embed_flatten, mask_flatten)
+-
+-        # prepare input for decoder
+-        assert self.two_stage or query_embed is not None
+-        bs, _, c = memory.shape
+-        enc_out_class, enc_out_coord_un_act = None, None
+-        if self.two_stage:
+-            output_memory, output_proposals = self.gen_encoder_output_proposals(memory, mask_flatten, spatial_shapes)
+-            # hack implementation for two-stage Deformable DETR
+-            enc_out_class = self.decoder.class_embed[self.decoder.num_layers](output_memory)
+-            enc_out_coord_un_act = self.decoder.bbox_embed[self.decoder.num_layers](output_memory) + output_proposals
+-            topk = self.two_stage_num_proposals
+-            topk_proposals = torch.topk(enc_out_class[..., 0], topk, dim=1)[1]
+-            topk_coords_un_act = torch.gather(enc_out_coord_un_act, 1, topk_proposals.unsqueeze(-1).repeat(1, 1, 4))
+-            topk_coords_un_act = topk_coords_un_act.detach()
+-            reference_points = topk_coords_un_act.sigmoid()
+-            init_reference_out = reference_points
+-            pos_trans_out = self.pos_trans_norm(self.pos_trans(self.get_proposal_pos_embed(topk_coords_un_act)))
+-            query_embed, tgt = torch.split(pos_trans_out, c, dim=2)
+-        else:
+-            query_embed, tgt = torch.split(query_embed, c, dim=1)
+-            query_embed = query_embed.unsqueeze(0).expand(bs, -1, -1)
+-            tgt = tgt.unsqueeze(0).expand(bs, -1, -1)
+-            reference_points = self.reference_points(query_embed).sigmoid()
+-            init_reference_out = reference_points
+-        # decoder
+-        hs, inter_ref, inter_object_query = self.decoder(tgt, reference_points, memory, spatial_shapes,
+-                                                         level_start_index, valid_ratios, query_embed, mask_flatten)
+-        return hs, init_reference_out, inter_ref, enc_out_class, enc_out_coord_un_act, inter_memory, inter_object_query
+-
+-
+-class DeformableTransformerEncoderLayer(nn.Module):
+-
+-    def __init__(self,
+-                 d_model=256, d_ffn=1024,
+-                 dropout=0.1, activation="relu",
+-                 n_levels=4, n_heads=8, n_points=4):
+-        super().__init__()
+-        # self attention
+-        self.self_attn = MSDeformAttn(d_model, n_levels, n_heads, n_points)
+-        self.dropout1 = nn.Dropout(dropout)
+-        self.norm1 = nn.LayerNorm(d_model)
+-        # ffn
+-        self.linear1 = nn.Linear(d_model, d_ffn)
+-        self.activation = _get_activation_fn(activation)
+-        self.dropout2 = nn.Dropout(dropout)
+-        self.linear2 = nn.Linear(d_ffn, d_model)
+-        self.dropout3 = nn.Dropout(dropout)
+-        self.norm2 = nn.LayerNorm(d_model)
+-
+-    @staticmethod
+-    def with_pos_embed(tensor, pos):
+-        return tensor if pos is None else tensor + pos
+-
+-    def forward_ffn(self, src):
+-        src2 = self.linear2(self.dropout2(self.activation(self.linear1(src))))
+-        src = src + self.dropout3(src2)
+-        src = self.norm2(src)
+-        return src
+-
+-    def forward(self, src, pos, reference_points, spatial_shapes, level_start_index, padding_mask=None):
+-        # self attention
+-        src2 = self.self_attn(self.with_pos_embed(src, pos), reference_points, src,
+-                              spatial_shapes, level_start_index, padding_mask)
+-        src = src + self.dropout1(src2)
+-        src = self.norm1(src)
+-        # ffn
+-        src = self.forward_ffn(src)
+-        return src
+-
+-
+-class DeformableTransformerEncoder(nn.Module):
+-
+-    def __init__(self, encoder_layer, num_layers, hda=None):
+-        super().__init__()
+-        self.layers = _get_clones(encoder_layer, num_layers)
+-        self.num_layers = num_layers
+-        self.hda = hda + [num_layers]
+-
+-    @staticmethod
+-    def get_reference_points(spatial_shapes, valid_ratios, device):
+-        reference_points_list = []
+-        for lvl, (H_, W_) in enumerate(spatial_shapes):
+-            ref_y, ref_x = torch.meshgrid(torch.linspace(0.5, H_ - 0.5, H_, dtype=torch.float32, device=device),
+-                                          torch.linspace(0.5, W_ - 0.5, W_, dtype=torch.float32, device=device),
+-                                          indexing='ij')
+-            ref_y = ref_y.reshape(-1)[None] / (valid_ratios[:, None, lvl, 1] * H_)
+-            ref_x = ref_x.reshape(-1)[None] / (valid_ratios[:, None, lvl, 0] * W_)
+-            ref = torch.stack((ref_x, ref_y), -1)
+-            reference_points_list.append(ref)
+-        reference_points = torch.cat(reference_points_list, 1)
+-        reference_points = reference_points[:, :, None] * valid_ratios[:, None]
+-        return reference_points
+-
+-    def forward(self, src, spatial_shapes, level_start_index, valid_ratios, pos=None, padding_mask=None):
+-        inter_memory = []
+-        output = src
+-        reference_points = self.get_reference_points(spatial_shapes, valid_ratios, device=src.device)
+-        for layer_idx, layer in enumerate(self.layers):
+-            output = layer(output, pos, reference_points, spatial_shapes, level_start_index, padding_mask)
+-            if self.hda is not None and (layer_idx+1) in self.hda:
+-                inter_memory.append(output)
+-        inter_memory = torch.stack(inter_memory, dim=1)
+-        return output, inter_memory
+-
+-
+-class DeformableTransformerDecoderLayer(nn.Module):
+-
+-    def __init__(self, d_model=256, d_ffn=1024,
+-                 dropout=0.1, activation="relu",
+-                 n_levels=4, n_heads=8, n_points=4):
+-        super().__init__()
+-        # cross attention
+-        self.cross_attn = MSDeformAttn(d_model, n_levels, n_heads, n_points)
+-        self.dropout1 = nn.Dropout(dropout)
+-        self.norm1 = nn.LayerNorm(d_model)
+-        # self attention
+-        self.self_attn = nn.MultiheadAttention(d_model, n_heads, dropout=dropout)
+-        self.dropout2 = nn.Dropout(dropout)
+-        self.norm2 = nn.LayerNorm(d_model)
+-        # ffn
+-        self.linear1 = nn.Linear(d_model, d_ffn)
+-        self.activation = _get_activation_fn(activation)
+-        self.dropout3 = nn.Dropout(dropout)
+-        self.linear2 = nn.Linear(d_ffn, d_model)
+-        self.dropout4 = nn.Dropout(dropout)
+-        self.norm3 = nn.LayerNorm(d_model)
+-
+-    @staticmethod
+-    def with_pos_embed(tensor, pos):
+-        return tensor if pos is None else tensor + pos
+-
+-    def forward_ffn(self, tgt):
+-        tgt2 = self.linear2(self.dropout3(self.activation(self.linear1(tgt))))
+-        tgt = tgt + self.dropout4(tgt2)
+-        tgt = self.norm3(tgt)
+-        return tgt
+-
+-    def forward(self, tgt, query_pos, reference_points, src, src_spatial_shapes,
+-                level_start_index, src_padding_mask=None):
+-        # self attention
+-        q = k = self.with_pos_embed(tgt, query_pos)
+-        tgt2 = self.self_attn(q.transpose(0, 1), k.transpose(0, 1), tgt.transpose(0, 1))[0].transpose(0, 1)
+-        tgt = tgt + self.dropout2(tgt2)
+-        tgt = self.norm2(tgt)
+-        # cross attention
+-        tgt2 = self.cross_attn(self.with_pos_embed(tgt, query_pos),
+-                               reference_points,
+-                               src, src_spatial_shapes, level_start_index, src_padding_mask)
+-        tgt = tgt + self.dropout1(tgt2)
+-        tgt = self.norm1(tgt)
+-        # ffn
+-        tgt = self.forward_ffn(tgt)
+-        return tgt
+-
+-
+-class DeformableTransformerDecoder(nn.Module):
+-
+-    def __init__(self, decoder_layer, num_layers, return_intermediate=False, hda=None):
+-        super().__init__()
+-        self.layers = _get_clones(decoder_layer, num_layers)
+-        self.num_layers = num_layers
+-        self.return_intermediate = return_intermediate
+-        # hack implementation for iterative bounding box refinement and two-stage Deformable DETR
+-        self.bbox_embed = None
+-        self.class_embed = None
+-        self.hda = hda + [num_layers]
+-
+-    def forward(self, tgt, reference_points, src, src_spatial_shapes, src_level_start_index, src_valid_ratios,
+-                query_pos=None, src_padding_mask=None):
+-        output = tgt
+-        intermediate = []
+-        intermediate_reference_points = []
+-        intermediate_object_query = []
+-        for lid, layer in enumerate(self.layers):
+-            if reference_points.shape[-1] == 4:
+-                reference_points_input = reference_points[:, :, None] \
+-                                         * torch.cat([src_valid_ratios, src_valid_ratios], -1)[:, None]
+-            else:
+-                assert reference_points.shape[-1] == 2
+-                reference_points_input = reference_points[:, :, None] * src_valid_ratios[:, None]
+-            output = layer(output, query_pos, reference_points_input, src, src_spatial_shapes,
+-                           src_level_start_index, src_padding_mask)
+-            # hack implementation for iterative bounding box refinement
+-            if self.bbox_embed is not None:
+-                tmp = self.bbox_embed[lid](output)
+-                if reference_points.shape[-1] == 4:
+-                    new_reference_points = tmp + inverse_sigmoid(reference_points)
+-                    new_reference_points = new_reference_points.sigmoid()
+-                else:
+-                    assert reference_points.shape[-1] == 2
+-                    new_reference_points = tmp
+-                    new_reference_points[..., :2] = tmp[..., :2] + inverse_sigmoid(reference_points)
+-                    new_reference_points = new_reference_points.sigmoid()
+-                reference_points = new_reference_points.detach()
+-            if self.return_intermediate:
+-                intermediate.append(output)
+-                intermediate_reference_points.append(reference_points)
+-            if self.hda is not None and (lid+1) in self.hda:
+-                intermediate_object_query.append(output)
+-        intermediate_object_query = torch.stack(intermediate_object_query, dim=1)
+-        if self.return_intermediate:
+-            return torch.stack(intermediate), torch.stack(intermediate_reference_points), intermediate_object_query
+-        return output, reference_points, intermediate_object_query
+-
+-
+-def _get_clones(module, n):
+-    return nn.ModuleList([copy.deepcopy(module) for _ in range(n)])
+-
+-
+-def _get_activation_fn(activation):
+-    """Return an activation function given a string"""
+-    if activation == "relu":
+-        return relu
+-    if activation == "gelu":
+-        return gelu
+-    if activation == "glu":
+-        return glu
+-    raise RuntimeError(F"activation should be relu/gelu, not {activation}.")
++import copy
++import math
++
++import torch
++from torch.nn.functional import relu, gelu, glu
++from torch import nn
++from torch.nn.init import xavier_uniform_, constant_, normal_
++
++from models.ops.modules import MSDeformAttn
++
++
++def inverse_sigmoid(x, eps=1e-5):
++    x = x.clamp(min=0, max=1)
++    x1 = x.clamp(min=eps)
++    x2 = (1 - x).clamp(min=eps)
++    return torch.log(x1 / x2)
++
++
++class DeformableTransformer(nn.Module):
++
++    def __init__(self,
++                 hidden_dim=256,
++                 num_heads=8,
++                 num_encoder_layers=6,
++                 num_decoder_layers=6,
++                 feedforward_dim=1024,
++                 dropout=0.0,
++                 activation="relu",
++                 return_intermediate_dec=True,
++                 num_feature_levels=4,
++                 dec_n_points=4,
++                 enc_n_points=4,
++                 two_stage=False,
++                 two_stage_num_proposals=300):
++        super().__init__()
++        self.hidden_dim = hidden_dim
++        self.feedforward_dim = feedforward_dim
++        self.num_heads = num_heads
++        self.dropout = dropout
++        self.num_feature_levels = num_feature_levels
++        self.two_stage = two_stage
++        self.two_stage_num_proposals = two_stage_num_proposals
++        self.hda = []
++        encoder_layer = DeformableTransformerEncoderLayer(
++            hidden_dim, feedforward_dim,
++            dropout, activation,
++            num_feature_levels, num_heads, enc_n_points)
++        self.encoder = DeformableTransformerEncoder(encoder_layer, num_encoder_layers, self.hda)
++        decoder_layer = DeformableTransformerDecoderLayer(
++            hidden_dim, feedforward_dim,
++            dropout, activation,
++            num_feature_levels, num_heads, dec_n_points)
++        self.decoder = DeformableTransformerDecoder(decoder_layer, num_decoder_layers,
++                                                    return_intermediate_dec, self.hda)
++        self.level_embed = nn.Parameter(torch.Tensor(num_feature_levels, hidden_dim))
++        if two_stage:
++            self.enc_output = nn.Linear(hidden_dim, hidden_dim)
++            self.enc_output_norm = nn.LayerNorm(hidden_dim)
++            self.pos_trans = nn.Linear(hidden_dim * 2, hidden_dim * 2)
++            self.pos_trans_norm = nn.LayerNorm(hidden_dim * 2)
++        else:
++            self.reference_points = nn.Linear(hidden_dim, 2)
++        self._reset_parameters()
++
++    def _reset_parameters(self):
++        for p in self.parameters():
++            if p.dim() > 1:
++                nn.init.xavier_uniform_(p)
++        for m in self.modules():
++            if isinstance(m, MSDeformAttn):
++                m.reset_parameters()
++        if not self.two_stage:
++            xavier_uniform_(self.reference_points.weight.data, gain=1.0)
++            constant_(self.reference_points.bias.data, 0.)
++        normal_(self.level_embed)
++
++    @staticmethod
++    def get_proposal_pos_embed(proposals):
++        num_pos_feats = 128
++        temperature = 10000
++        scale = 2 * math.pi
++        dim_t = torch.arange(num_pos_feats, dtype=torch.float32, device=proposals.device)
++        dim_t = temperature ** (2 * (dim_t // 2) / num_pos_feats)
++        # N, L, 4
++        proposals = proposals.sigmoid() * scale
++        # N, L, 4, 128
++        pos = proposals[:, :, :, None] / dim_t
++        # N, L, 4, 64, 2
++        pos = torch.stack((pos[:, :, :, 0::2].sin(), pos[:, :, :, 1::2].cos()), dim=4).flatten(2)
++        return pos
++
++    def gen_encoder_output_proposals(self, memory, memory_padding_mask, spatial_shapes):
++        n_, s_, c_ = memory.shape
++        proposals = []
++        _cur = 0
++        for lvl, (H_, W_) in enumerate(spatial_shapes):
++            mask_flatten_ = memory_padding_mask[:, _cur:(_cur + H_ * W_)].view(n_, H_, W_, 1)
++            valid_h = torch.sum(~mask_flatten_[:, :, 0, 0], 1)
++            valid_w = torch.sum(~mask_flatten_[:, 0, :, 0], 1)
++            grid_y, grid_x = torch.meshgrid(torch.linspace(0, H_ - 1, H_, dtype=torch.float32, device=memory.device),
++                                            torch.linspace(0, W_ - 1, W_, dtype=torch.float32, device=memory.device),
++                                            indexing='ij')
++            grid = torch.cat([grid_x.unsqueeze(-1), grid_y.unsqueeze(-1)], -1)
++            scale = torch.cat([valid_w.unsqueeze(-1), valid_h.unsqueeze(-1)], 1).view(n_, 1, 1, 2)
++            grid = torch.div((grid.unsqueeze(0).expand(n_, -1, -1, -1) + 0.5), scale)
++            wh = torch.mul(torch.ones_like(grid) * 0.05, (2.0 ** lvl))
++            proposal = torch.cat((grid, wh), -1).view(n_, -1, 4)
++            proposals.append(proposal)
++            _cur += (H_ * W_)
++        output_proposals = torch.cat(proposals, 1)
++        output_proposals_valid = torch.all(torch.bitwise_and(torch.gt(output_proposals, 0.01), output_proposals < 0.99),
++                                           dim=-1, keepdim=True)
++        output_proposals = torch.log(output_proposals / (1 - output_proposals))
++        output_proposals = output_proposals.masked_fill(torch.unsqueeze(memory_padding_mask, -1), float('inf'))
++        output_proposals = output_proposals.masked_fill(~output_proposals_valid, float('inf'))
++
++        output_memory = memory
++        output_memory = output_memory.masked_fill(torch.unsqueeze(memory_padding_mask, -1), float(0))
++        output_memory = output_memory.masked_fill(~output_proposals_valid, float(0))
++        output_memory = self.enc_output_norm(self.enc_output(output_memory))
++        return output_memory, output_proposals
++
++    @staticmethod
++    def get_valid_ratio(mask):
++        _, h, w = mask.shape
++        valid_h = torch.sum(~mask[:, :, 0], 1)
++        valid_w = torch.sum(~mask[:, 0, :], 1)
++        valid_ratio_h = valid_h.float() / h
++        valid_ratio_w = valid_w.float() / w
++        valid_ratio = torch.stack([valid_ratio_w, valid_ratio_h], -1)
++        return valid_ratio
++
++    def forward(self, srcs, masks, pos_embeds, query_embed=None, slots=None, slot_mapper=None):
++        # prepare input for encoder
++        src_flatten = []
++        mask_flatten = []
++        lvl_pos_embed_flatten = []
++        spatial_shapes = []
++        for lvl, (src, mask, pos_embed) in enumerate(zip(srcs, masks, pos_embeds)):
++            bs, c, h, w = src.shape
++            spatial_shape = (h, w)
++            spatial_shapes.append(spatial_shape)
++            src = src.flatten(2).transpose(1, 2)
++            mask = mask.flatten(1)
++            pos_embed = pos_embed.flatten(2).transpose(1, 2)
++            lvl_pos_embed = pos_embed + self.level_embed[lvl].view(1, 1, -1)
++            lvl_pos_embed_flatten.append(lvl_pos_embed)
++            src_flatten.append(src)
++            mask_flatten.append(mask)
++        src_flatten = torch.cat(src_flatten, 1)
++        mask_flatten = torch.cat(mask_flatten, 1)
++        lvl_pos_embed_flatten = torch.cat(lvl_pos_embed_flatten, 1)
++        spatial_shapes = torch.as_tensor(spatial_shapes, dtype=torch.long, device=src_flatten.device)
++        level_start_index = torch.cat((spatial_shapes.new_zeros((1, )), spatial_shapes.prod(1).cumsum(0)[:-1]))
++        valid_ratios = torch.stack([self.get_valid_ratio(m) for m in masks], 1)
++        # encoder
++        memory, inter_memory = self.encoder(src_flatten, spatial_shapes, level_start_index,
++                                            valid_ratios, lvl_pos_embed_flatten, mask_flatten)
++
++        # prepare input for decoder
++        assert self.two_stage or query_embed is not None
++        bs, _, c = memory.shape
++        enc_out_class, enc_out_coord_un_act = None, None
++        if self.two_stage:
++            output_memory, output_proposals = self.gen_encoder_output_proposals(memory, mask_flatten, spatial_shapes)
++            # hack implementation for two-stage Deformable DETR
++            enc_out_class = self.decoder.class_embed[self.decoder.num_layers](output_memory)
++            enc_out_coord_un_act = self.decoder.bbox_embed[self.decoder.num_layers](output_memory) + output_proposals
++            topk = self.two_stage_num_proposals
++            topk_proposals = torch.topk(enc_out_class[..., 0], topk, dim=1)[1]
++            topk_coords_un_act = torch.gather(enc_out_coord_un_act, 1, topk_proposals.unsqueeze(-1).repeat(1, 1, 4))
++            topk_coords_un_act = topk_coords_un_act.detach()
++            reference_points = topk_coords_un_act.sigmoid()
++            init_reference_out = reference_points
++            pos_trans_out = self.pos_trans_norm(self.pos_trans(self.get_proposal_pos_embed(topk_coords_un_act)))
++            query_embed, tgt = torch.split(pos_trans_out, c, dim=2)
++        else:
++            query_embed, tgt = torch.split(query_embed, c, dim=1)
++            query_embed = query_embed.unsqueeze(0).expand(bs, -1, -1)
++            tgt = tgt.unsqueeze(0).expand(bs, -1, -1)
++            if slots is not None:
++                # CGSA HSA fusion (rtdetrv2_decoder._get_decoder_input): the content
++                # queries are offset by per-segment MLP-mapped slots.
++                from models.sfda_ports import fuse_tgt_slots_with_mlp  # installed from third_party/ddt_extra
++                tgt = fuse_tgt_slots_with_mlp(tgt, slots, slot_mapper)
++            reference_points = self.reference_points(query_embed).sigmoid()
++            init_reference_out = reference_points
++        # decoder
++        hs, inter_ref, inter_object_query = self.decoder(tgt, reference_points, memory, spatial_shapes,
++                                                         level_start_index, valid_ratios, query_embed, mask_flatten)
++        return hs, init_reference_out, inter_ref, enc_out_class, enc_out_coord_un_act, inter_memory, inter_object_query
++
++
++class DeformableTransformerEncoderLayer(nn.Module):
++
++    def __init__(self,
++                 d_model=256, d_ffn=1024,
++                 dropout=0.1, activation="relu",
++                 n_levels=4, n_heads=8, n_points=4):
++        super().__init__()
++        # self attention
++        self.self_attn = MSDeformAttn(d_model, n_levels, n_heads, n_points)
++        self.dropout1 = nn.Dropout(dropout)
++        self.norm1 = nn.LayerNorm(d_model)
++        # ffn
++        self.linear1 = nn.Linear(d_model, d_ffn)
++        self.activation = _get_activation_fn(activation)
++        self.dropout2 = nn.Dropout(dropout)
++        self.linear2 = nn.Linear(d_ffn, d_model)
++        self.dropout3 = nn.Dropout(dropout)
++        self.norm2 = nn.LayerNorm(d_model)
++
++    @staticmethod
++    def with_pos_embed(tensor, pos):
++        return tensor if pos is None else tensor + pos
++
++    def forward_ffn(self, src):
++        src2 = self.linear2(self.dropout2(self.activation(self.linear1(src))))
++        src = src + self.dropout3(src2)
++        src = self.norm2(src)
++        return src
++
++    def forward(self, src, pos, reference_points, spatial_shapes, level_start_index, padding_mask=None):
++        # self attention
++        src2 = self.self_attn(self.with_pos_embed(src, pos), reference_points, src,
++                              spatial_shapes, level_start_index, padding_mask)
++        src = src + self.dropout1(src2)
++        src = self.norm1(src)
++        # ffn
++        src = self.forward_ffn(src)
++        return src
++
++
++class DeformableTransformerEncoder(nn.Module):
++
++    def __init__(self, encoder_layer, num_layers, hda=None):
++        super().__init__()
++        self.layers = _get_clones(encoder_layer, num_layers)
++        self.num_layers = num_layers
++        self.hda = hda + [num_layers]
++
++    @staticmethod
++    def get_reference_points(spatial_shapes, valid_ratios, device):
++        reference_points_list = []
++        for lvl, (H_, W_) in enumerate(spatial_shapes):
++            ref_y, ref_x = torch.meshgrid(torch.linspace(0.5, H_ - 0.5, H_, dtype=torch.float32, device=device),
++                                          torch.linspace(0.5, W_ - 0.5, W_, dtype=torch.float32, device=device),
++                                          indexing='ij')
++            ref_y = ref_y.reshape(-1)[None] / (valid_ratios[:, None, lvl, 1] * H_)
++            ref_x = ref_x.reshape(-1)[None] / (valid_ratios[:, None, lvl, 0] * W_)
++            ref = torch.stack((ref_x, ref_y), -1)
++            reference_points_list.append(ref)
++        reference_points = torch.cat(reference_points_list, 1)
++        reference_points = reference_points[:, :, None] * valid_ratios[:, None]
++        return reference_points
++
++    def forward(self, src, spatial_shapes, level_start_index, valid_ratios, pos=None, padding_mask=None):
++        inter_memory = []
++        output = src
++        reference_points = self.get_reference_points(spatial_shapes, valid_ratios, device=src.device)
++        for layer_idx, layer in enumerate(self.layers):
++            output = layer(output, pos, reference_points, spatial_shapes, level_start_index, padding_mask)
++            if self.hda is not None and (layer_idx+1) in self.hda:
++                inter_memory.append(output)
++        inter_memory = torch.stack(inter_memory, dim=1)
++        return output, inter_memory
++
++
++class DeformableTransformerDecoderLayer(nn.Module):
++
++    def __init__(self, d_model=256, d_ffn=1024,
++                 dropout=0.1, activation="relu",
++                 n_levels=4, n_heads=8, n_points=4):
++        super().__init__()
++        # cross attention
++        self.cross_attn = MSDeformAttn(d_model, n_levels, n_heads, n_points)
++        self.dropout1 = nn.Dropout(dropout)
++        self.norm1 = nn.LayerNorm(d_model)
++        # self attention
++        self.self_attn = nn.MultiheadAttention(d_model, n_heads, dropout=dropout)
++        self.dropout2 = nn.Dropout(dropout)
++        self.norm2 = nn.LayerNorm(d_model)
++        # ffn
++        self.linear1 = nn.Linear(d_model, d_ffn)
++        self.activation = _get_activation_fn(activation)
++        self.dropout3 = nn.Dropout(dropout)
++        self.linear2 = nn.Linear(d_ffn, d_model)
++        self.dropout4 = nn.Dropout(dropout)
++        self.norm3 = nn.LayerNorm(d_model)
++
++    @staticmethod
++    def with_pos_embed(tensor, pos):
++        return tensor if pos is None else tensor + pos
++
++    def forward_ffn(self, tgt):
++        tgt2 = self.linear2(self.dropout3(self.activation(self.linear1(tgt))))
++        tgt = tgt + self.dropout4(tgt2)
++        tgt = self.norm3(tgt)
++        return tgt
++
++    def forward(self, tgt, query_pos, reference_points, src, src_spatial_shapes,
++                level_start_index, src_padding_mask=None):
++        # self attention
++        q = k = self.with_pos_embed(tgt, query_pos)
++        tgt2 = self.self_attn(q.transpose(0, 1), k.transpose(0, 1), tgt.transpose(0, 1))[0].transpose(0, 1)
++        tgt = tgt + self.dropout2(tgt2)
++        tgt = self.norm2(tgt)
++        # cross attention
++        tgt2 = self.cross_attn(self.with_pos_embed(tgt, query_pos),
++                               reference_points,
++                               src, src_spatial_shapes, level_start_index, src_padding_mask)
++        tgt = tgt + self.dropout1(tgt2)
++        tgt = self.norm1(tgt)
++        # ffn
++        tgt = self.forward_ffn(tgt)
++        return tgt
++
++
++class DeformableTransformerDecoder(nn.Module):
++
++    def __init__(self, decoder_layer, num_layers, return_intermediate=False, hda=None):
++        super().__init__()
++        self.layers = _get_clones(decoder_layer, num_layers)
++        self.num_layers = num_layers
++        self.return_intermediate = return_intermediate
++        # hack implementation for iterative bounding box refinement and two-stage Deformable DETR
++        self.bbox_embed = None
++        self.class_embed = None
++        self.hda = hda + [num_layers]
++
++    def forward(self, tgt, reference_points, src, src_spatial_shapes, src_level_start_index, src_valid_ratios,
++                query_pos=None, src_padding_mask=None):
++        output = tgt
++        intermediate = []
++        intermediate_reference_points = []
++        intermediate_object_query = []
++        for lid, layer in enumerate(self.layers):
++            if reference_points.shape[-1] == 4:
++                reference_points_input = reference_points[:, :, None] \
++                                         * torch.cat([src_valid_ratios, src_valid_ratios], -1)[:, None]
++            else:
++                assert reference_points.shape[-1] == 2
++                reference_points_input = reference_points[:, :, None] * src_valid_ratios[:, None]
++            output = layer(output, query_pos, reference_points_input, src, src_spatial_shapes,
++                           src_level_start_index, src_padding_mask)
++            # hack implementation for iterative bounding box refinement
++            if self.bbox_embed is not None:
++                tmp = self.bbox_embed[lid](output)
++                if reference_points.shape[-1] == 4:
++                    new_reference_points = tmp + inverse_sigmoid(reference_points)
++                    new_reference_points = new_reference_points.sigmoid()
++                else:
++                    assert reference_points.shape[-1] == 2
++                    new_reference_points = tmp
++                    new_reference_points[..., :2] = tmp[..., :2] + inverse_sigmoid(reference_points)
++                    new_reference_points = new_reference_points.sigmoid()
++                reference_points = new_reference_points.detach()
++            if self.return_intermediate:
++                intermediate.append(output)
++                intermediate_reference_points.append(reference_points)
++            if self.hda is not None and (lid+1) in self.hda:
++                intermediate_object_query.append(output)
++        intermediate_object_query = torch.stack(intermediate_object_query, dim=1)
++        if self.return_intermediate:
++            return torch.stack(intermediate), torch.stack(intermediate_reference_points), intermediate_object_query
++        return output, reference_points, intermediate_object_query
++
++
++def _get_clones(module, n):
++    return nn.ModuleList([copy.deepcopy(module) for _ in range(n)])
++
++
++def _get_activation_fn(activation):
++    """Return an activation function given a string"""
++    if activation == "relu":
++        return relu
++    if activation == "gelu":
++        return gelu
++    if activation == "glu":
++        return glu
++    raise RuntimeError(F"activation should be relu/gelu, not {activation}.")
+diff --git a/utils/checkpoints_utils.py b/utils/checkpoints_utils.py
+index 941c5c6..4a85d9d 100644
+--- a/utils/checkpoints_utils.py
++++ b/utils/checkpoints_utils.py
+@@ -7,7 +7,14 @@ def resume_and_load(model, ckpt_path, device):
+     checkpoints = torch.load(ckpt_path, map_location=device)
+     if 'model' in checkpoints.keys() and 'optimizer' in checkpoints.keys():
+         checkpoints = convert_official_ckpt(checkpoints, model.state_dict())
+-    missing_keys, unexpected_keys = model.load_state_dict(checkpoints)
++    # A model built with hsa_slots > 0 (CGSA port) carries a `slot_mapper` that
++    # the shared source checkpoint does not have; it is zero-initialised so the
++    # network starts exactly at the source model. Any other mismatch is an error.
++    missing_keys, unexpected_keys = model.load_state_dict(checkpoints, strict=False)
++    other_missing = [k for k in missing_keys if not k.startswith('slot_mapper.')]
++    if other_missing or unexpected_keys:
++        raise RuntimeError(f"checkpoint/model mismatch: missing={other_missing[:5]} "
++                           f"unexpected={list(unexpected_keys)[:5]}")
+     print("Missing keys:", missing_keys)
+     print("Unexpected keys:", unexpected_keys)
+     return model

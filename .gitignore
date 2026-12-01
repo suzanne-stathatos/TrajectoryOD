@@ -1,0 +1,30 @@
+# third-party checkouts created by third_party/setup_third_party.sh
+/third_party/DDT/
+/TrackEval/
+
+# weights, dumps, run outputs
+*.pt
+*.pth
+*.ckpt
+runs/
+wandb/
+logs/
+
+# python
+__pycache__/
+*.pyc
+
+
+# LaTeX build
+*.aux
+*.fdb_latexmk
+*.fls
+*.synctex.gz
+*.blg
+*.brf
+*.log
+*.out
+/data/
+
+# machine-specific path overrides (see paths.sh)
+/paths.local.sh
