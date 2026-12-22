@@ -233,12 +233,11 @@ submitting under `DRY_RUN=1`.
 @article{stathatos2026calibration,
   title   = {Calibration-Preserving Source-Free Detector Adaptation for Detection and Tracking in Low-{SNR} Video},
   author  = {Stathatos, Suzanne and Marks, Markus and Hobley, Michael and Perona, Pietro},
-  journal = {arXiv preprint},
+  journal = {https://arxiv.org/abs/2612.31701},
   year    = {2026}
 }
 ```
 
-<!-- TODO(release): fill in the arXiv number -->
 
 ## License
 
